@@ -100,7 +100,7 @@ def main() -> int:
     )
     prompt_ids = tokenizer(text, return_tensors="pt").input_ids[0].to(device)
 
-    print(f"gpu: {torch.cuda.get_device_name(0)}")
+    print(f"gpu: {torch.cuda.get_device_name(0)}", flush=True)
     target = load_model("target", device=device)
     drafts = {
         s.name: load_model(s.name, device=device)
@@ -134,29 +134,94 @@ def main() -> int:
     ms = timeit(lambda: verify_and_correct(props, q, p, cfg))
     print(f"  verify_and_correct (gamma={args.gamma})    : {ms:7.2f}   <- CPU/GPU syncs")
 
-    # ---- end-to-end --------------------------------------------------------
-    print("\n--- end to end ---")
-    generate_baseline(target, prompt_ids, max_new_tokens=8, cfg=cfg)
-    base = generate_baseline(target, prompt_ids, max_new_tokens=args.max_new_tokens, cfg=cfg)
-    print(
-        f"  baseline: {base.tokens_per_second:6.1f} tok/s  "
-        f"({base.n_target_forwards} forwards, {base.elapsed_s * 1000 / base.n_target_forwards:.1f} ms each)"
-    )
+    # ---- what does a single decode step actually cost? ---------------------
+    # The end-to-end baseline runs far slower per forward than the microbenchmark
+    # above, so the gap is somewhere in the sampling tail, not the forward.
+    print("\n--- decode step breakdown (ms per token) ---")
+    cache = new_cache()
+    logits_live = forward_with_cache(target.model, cache, prompt_ids, 0)[-1]
+    base_len = cache_length(cache)
+    one = torch.tensor([100], dtype=torch.long, device=device)
 
-    for name, draft in drafts.items():
-        dec = SpeculativeDecoder(target, draft, gamma=args.gamma)
+    def fwd_only():
+        if cache_length(cache) > base_len:
+            cache.crop(base_len - cache_length(cache))
+        forward_with_cache(target.model, cache, one, base_len)
+
+    def fwd_probs():
+        if cache_length(cache) > base_len:
+            cache.crop(base_len - cache_length(cache))
+        lg = forward_with_cache(target.model, cache, one, base_len)[-1]
+        logits_to_probs(align_vocab(lg, vocab), cfg)
+
+    def fwd_probs_sample():
+        if cache_length(cache) > base_len:
+            cache.crop(base_len - cache_length(cache))
+        lg = forward_with_cache(target.model, cache, one, base_len)[-1]
+        pr = logits_to_probs(align_vocab(lg, vocab), cfg)
+        torch.multinomial(pr, num_samples=1)
+
+    def fwd_full():
+        if cache_length(cache) > base_len:
+            cache.crop(base_len - cache_length(cache))
+        lg = forward_with_cache(target.model, cache, one, base_len)[-1]
+        pr = logits_to_probs(align_vocab(lg, vocab), cfg)
+        int(torch.multinomial(pr, num_samples=1).squeeze(-1))
+
+    print(f"  forward only                   : {timeit(fwd_only):7.2f}")
+    print(f"  + logits_to_probs              : {timeit(fwd_probs):7.2f}")
+    print(f"  + multinomial                  : {timeit(fwd_probs_sample):7.2f}")
+    print(f"  + int() host sync              : {timeit(fwd_full):7.2f}")
+
+    probs = logits_to_probs(align_vocab(logits_live, vocab), cfg)
+    print(f"  multinomial alone ({vocab})   : {timeit(lambda: torch.multinomial(probs, 1)):7.2f}")
+    print(f"  argmax alone      ({vocab})   : {timeit(lambda: probs.argmax()):7.2f}")
+
+    # ---- end-to-end, round robin -------------------------------------------
+    # Measured repeatedly and interleaved. A single pass through the pool cannot
+    # tell a genuinely faster draft apart from one that merely ran later, after
+    # GPU clocks and the caching allocator had settled.
+    print("\n--- end to end (3 reps, round robin) ---", flush=True)
+    decoders = {
+        name: SpeculativeDecoder(target, draft, gamma=args.gamma)
+        for name, draft in drafts.items()
+    }
+    for dec in decoders.values():
         dec.generate(prompt_ids, max_new_tokens=8, cfg=cfg)
-        r = dec.generate(prompt_ids, max_new_tokens=args.max_new_tokens, cfg=cfg)
-        s = r.extra["stats"]
-        match = "MATCH" if r.tokens == base.tokens else "*** MISMATCH ***"
-        # What the measured component costs predict, ignoring Python overhead.
-        predicted_ms = s.n_iterations * (tg + args.gamma * t1 * 0)  # drafts timed below
-        print(
-            f"  {name:22} {r.tokens_per_second:6.1f} tok/s "
-            f"({r.tokens_per_second / base.tokens_per_second:.2f}x)  "
-            f"accept={s.acceptance_rate:.3f}  iters={s.n_iterations}  "
-            f"tok/pass={s.mean_accepted_per_iteration:.2f}  {match}"
+    generate_baseline(target, prompt_ids, max_new_tokens=8, cfg=cfg)
+
+    baselines: list[float] = []
+    per_draft: dict[str, list[float]] = {name: [] for name in decoders}
+    reference: list[int] | None = None
+
+    for rep in range(3):
+        base = generate_baseline(
+            target, prompt_ids, max_new_tokens=args.max_new_tokens, cfg=cfg
         )
+        baselines.append(base.tokens_per_second)
+        reference = reference or base.tokens
+        print(
+            f"  rep{rep} baseline               : {base.tokens_per_second:6.1f} tok/s "
+            f"({base.elapsed_s * 1000 / base.n_target_forwards:5.1f} ms/forward)",
+            flush=True,
+        )
+        for name, dec in decoders.items():
+            r = dec.generate(prompt_ids, max_new_tokens=args.max_new_tokens, cfg=cfg)
+            s = r.extra["stats"]
+            per_draft[name].append(r.tokens_per_second)
+            match = "MATCH" if r.tokens == reference else "*** MISMATCH ***"
+            print(
+                f"  rep{rep} {name:22} {r.tokens_per_second:6.1f} tok/s "
+                f"({r.tokens_per_second / base.tokens_per_second:.2f}x)  "
+                f"accept={s.acceptance_rate:.3f}  iters={s.n_iterations}  {match}",
+                flush=True,
+            )
+
+    print("\n--- summary (best of 3, to discount warmup) ---")
+    best_base = max(baselines)
+    print(f"  baseline           : {best_base:6.1f} tok/s")
+    for name, vals in per_draft.items():
+        print(f"  {name:19}: {max(vals):6.1f} tok/s  ({max(vals) / best_base:.2f}x)")
     return 0
 
 

@@ -66,6 +66,46 @@ nothing. It remains exact against the baseline because the canonical width is a
 property of the engine and the baseline applies the identical projection
 (`generate_baseline(..., vocab_size=decoder.vocab_size)`).
 
+## Performance: where things actually stand
+
+Correctness is done. Speed is not: **speculative decoding is currently 0.82-0.92x
+the baseline** — slower — on every draft in the pool. The cause is measured, not
+guessed (`scripts/profile_overhead.py`).
+
+Forward-pass cost divided by layer count, batch 1, H200, bf16:
+
+| model | layers | ms/forward | ms per layer |
+|---|---|---|---|
+| Qwen2.5-7B (target) | 28 | 18.31 | 0.654 |
+| Qwen2.5-1.5B | 28 | 17.86 | 0.638 |
+| Qwen2.5-0.5B | 24 | 15.37 | 0.640 |
+| Qwen2.5-Coder-1.5B | 28 | 17.87 | 0.638 |
+
+Forward time is `layers x 0.64 ms` and does not care about model *width*. The
+decode loop is bound by per-layer kernel-launch and Python dispatch overhead,
+with the GPU mostly idle. Two consequences:
+
+- Qwen2.5-1.5B has **the same 28 layers as the 7B target**, so a draft call
+  costs the same as a target call. Speculation cannot win when that is true —
+  it needs `draft_cost << target_cost`.
+- Per iteration: 4 draft forwards (71.6 ms) + one verify (21.5 ms) = 93 ms for
+  ~4.4 tokens = 21 ms/token, against a baseline of 18.3 ms/token. Predicted
+  0.87x, measured 0.88x.
+
+Acceptance rates are healthy (0.84-0.92) and target forwards drop 4.3x
+(129 → 30), so the *algorithm* is doing its job. The wall clock does not follow
+because the cost model is wrong on this stack, not because the speculation is
+ineffective.
+
+Corroboration that this is overhead rather than compute: the target's 5-token
+verification costs 21.5 ms against 18.3 ms for one token — 5x the arithmetic for
+1.17x the time. Sampling is nowhere near the critical path (`multinomial`
+0.09 ms, `verify_and_correct` 0.04 ms).
+
+Anything measured here must be warmed up first. A cold first pass reports the
+baseline at 17.5 tok/s against a steady-state 54.2 tok/s, which is enough to
+invert the conclusion entirely.
+
 ## Layout
 
 ```
