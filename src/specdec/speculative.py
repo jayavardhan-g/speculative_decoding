@@ -40,7 +40,13 @@ import torch
 from .baseline import GenerationResult
 from .cache_utils import cache_length, crop_cache, forward_with_cache, new_cache
 from .models import LoadedModel
-from .sampling import SamplingConfig, align_vocab, logits_to_probs, sample_from_probs
+from .sampling import (
+    SamplingConfig,
+    align_vocab,
+    logits_to_probs,
+    sample_from_probs,
+    uniform_scalar,
+)
 
 
 @dataclass
@@ -117,10 +123,8 @@ def verify_and_correct(
                 continue
             return i, target_token
 
-        p_x, q_x = p_i[x], q_i[x]
-        ratio = torch.clamp(p_x / q_x, max=1.0)
-        r = torch.rand((), generator=generator, device=p_probs.device)
-        if bool(r < ratio):
+        acceptance_prob = min(1.0, float(p_i[x]) / float(q_i[x]))
+        if uniform_scalar(generator, p_probs.device) < acceptance_prob:
             continue
 
         residual = torch.clamp(p_i - q_i, min=0.0)

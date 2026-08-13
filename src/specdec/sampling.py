@@ -106,8 +106,35 @@ def logits_to_probs(logits: torch.Tensor, cfg: SamplingConfig) -> torch.Tensor:
     return torch.softmax(logits, dim=-1)
 
 
+def _generator_device(generator: torch.Generator | None) -> torch.device | None:
+    return None if generator is None else generator.device
+
+
 def sample_from_probs(
     probs: torch.Tensor, generator: torch.Generator | None = None
 ) -> torch.Tensor:
-    """Draw one token id from a ``(V,)`` distribution. Returns a 0-d LongTensor."""
+    """Draw one token id from a ``(V,)`` distribution. Returns a 0-d LongTensor.
+
+    A ``Generator`` is bound to a device, and torch refuses to use a CPU
+    generator on CUDA tensors. Rather than making every caller keep the two in
+    sync, a mismatch is resolved by drawing on the generator's device: it costs
+    one scalar transfer and keeps a seeded run reproducible regardless of where
+    the model happens to live.
+    """
+    gen_device = _generator_device(generator)
+    if gen_device is not None and gen_device.type != probs.device.type:
+        token = torch.multinomial(probs.to(gen_device), num_samples=1, generator=generator)
+        return token.squeeze(-1).to(probs.device)
     return torch.multinomial(probs, num_samples=1, generator=generator).squeeze(-1)
+
+
+def uniform_scalar(
+    generator: torch.Generator | None = None, device: torch.device | None = None
+) -> float:
+    """Draw one U[0, 1) value as a Python float.
+
+    Returned as a float rather than a tensor so callers can compare it against
+    values living on any device without tripping over a device mismatch.
+    """
+    gen_device = _generator_device(generator) or device or torch.device("cpu")
+    return float(torch.rand((), generator=generator, device=gen_device))
