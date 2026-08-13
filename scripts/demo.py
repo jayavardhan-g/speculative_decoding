@@ -59,6 +59,13 @@ def main() -> int:
         else [args.draft]
     )
 
+    # First forwards pay for cuBLAS autotuning and lazy kernel loading, which
+    # on a short run is large enough to swamp the measurement entirely.
+    print("warming up ...", flush=True)
+    generate_baseline(
+        target, prompt_ids, max_new_tokens=8, cfg=SamplingConfig(temperature=0.0)
+    )
+
     print("running target-only baseline ...", flush=True)
     baseline = generate_baseline(
         target,
@@ -77,6 +84,7 @@ def main() -> int:
         print(f"\nloading draft {name} ...", flush=True)
         draft = load_model(name, device=device)
         decoder = SpeculativeDecoder(target, draft, gamma=args.gamma, eos_token_ids=eos)
+        decoder.generate(prompt_ids, max_new_tokens=8, cfg=SamplingConfig(temperature=0.0))
         result = decoder.generate(
             prompt_ids,
             max_new_tokens=args.max_new_tokens,
