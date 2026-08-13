@@ -22,8 +22,10 @@ cheaper than a target call. Adaptive switching is next.
 Phase 0 finished correct but *slower than the baseline* — 0.88x — for a reason
 that had nothing to do with the algorithm, so fixing that came first: a
 controller that switches between drafts is pointless while there is no speedup
-for it to be adaptive about. See [Making it actually
-faster](#making-it-actually-faster).
+for it to be adaptive about. It now runs at **2.25x** the target-only baseline
+at `γ=4` and **2.56x** at `γ=8`, with both sides compiled. See [Making it
+actually faster](#making-it-actually-faster) for the diagnosis and
+[Results](#results) for the numbers.
 
 ## The correctness property
 
@@ -84,9 +86,9 @@ Measured forward-pass cost at batch size 1, divided by layer count:
 
 | model | layers | eager ms | **eager ms/layer** | compiled ms | **compiled ms/layer** |
 |---|---|---|---|---|---|
-| Qwen2.5-14B (target) | 48 | 39.02 | 0.813 | 10.73 | 0.224 |
+| Qwen2.5-14B (target) | 48 | 39.02 | 0.813 | 10.72 | 0.223 |
 | Qwen2.5-1.5B | 28 | 22.61 | 0.808 | 2.74 | 0.098 |
-| Qwen2.5-0.5B | 24 | 19.68 | 0.820 | 1.69 | 0.070 |
+| Qwen2.5-0.5B | 24 | 19.68 | 0.820 | 1.69 | 0.071 |
 | Qwen2.5-Coder-1.5B | 28 | 22.53 | 0.805 | 2.74 | 0.098 |
 
 Read the eager `ms/layer` column: **0.813, 0.808, 0.820, 0.805**. Flat, across
@@ -169,50 +171,96 @@ compiled : noise floor 0.281  (shape-specialised kernels, so slightly higher)
 
 Every divergence sat exactly on the floor, and none above it.
 
+The cleanest evidence that this is arithmetic rather than the engine: **the
+target-only baseline disagrees with itself.** Running it three times on one
+prompt with no speculation anywhere, two runs emitted a different token at
+position 118 than the third. Whatever is happening at position 118 is not
+something speculative decoding did.
+
 None of this threatens the *sampled* path. There the accept/reject rule is
 exact for any `q`, and `p` is whatever distribution the target computed — the
 algorithm adds no error of its own. It is specifically greedy decoding, where
 `p` collapses to a point mass, that turns two ulps into a different sentence.
 
-## Performance: where things actually stand
+## Results
 
-Correctness is done. Speed is not: **speculative decoding is currently 0.82-0.92x
-the baseline** — slower — on every draft in the pool. The cause is measured, not
-guessed (`scripts/profile_overhead.py`).
+H200, bf16, batch 1, 128 new tokens, `γ=4`, best of three interleaved
+repetitions after a discarded warm-up rep (`scripts/profile_overhead.py`).
 
-Forward-pass cost divided by layer count, batch 1, H200, bf16:
+| | baseline | 1.5B draft | 0.5B draft | Coder-1.5B draft |
+|---|---|---|---|---|
+| eager | 43.5 tok/s | 58.5 (1.35x) | 58.0 (1.33x) | 54.6 (1.26x) |
+| **compiled** | **86.2 tok/s** | **174.8 (2.03x)** | **194.1 (2.25x)** | **164.4 (1.91x)** |
 
-| model | layers | ms/forward | ms per layer |
+Both columns get the same treatment — a compiled speculative run measured
+against an eager baseline would report a speedup that is mostly the compiler's.
+Compilation alone doubles the baseline (43.5 → 86.2); speculation on top of it
+roughly doubles again, for **4.5x** end to end against where Phase 0 stood.
+
+### Draft depth
+
+Deeper drafting amortises one verification over more tokens, but compounds the
+chance an early rejection throws the rest away. Compiled, same setup:
+
+| draft | `γ=2` | `γ=4` | `γ=8` |
 |---|---|---|---|
-| Qwen2.5-7B (target) | 28 | 18.31 | 0.654 |
-| Qwen2.5-1.5B | 28 | 17.86 | 0.638 |
-| Qwen2.5-0.5B | 24 | 15.37 | 0.640 |
-| Qwen2.5-Coder-1.5B | 28 | 17.87 | 0.638 |
+| Qwen2.5-1.5B | 1.68x (accept 0.955) | 2.03x (0.911) | **2.29x** (0.824) |
+| Qwen2.5-0.5B | 1.84x (0.913) | 2.25x (0.798) | **2.56x** (0.681) |
+| Qwen2.5-Coder-1.5B | 1.61x (0.902) | 1.91x (0.825) | **2.06x** (0.770) |
 
-Forward time is `layers x 0.64 ms` and does not care about model *width*. The
-decode loop is bound by per-layer kernel-launch and Python dispatch overhead,
-with the GPU mostly idle. Two consequences:
+Acceptance falls monotonically with depth, as it must, and throughput still
+rises — so the optimum is past 8 on this prompt and the sweep has not found it
+yet. Note also that the *ordering* of the drafts is stable across depths here
+but the gaps are not, which is the kind of thing a per-domain controller has to
+track rather than assume.
 
-- Qwen2.5-1.5B has **the same 28 layers as the 7B target**, so a draft call
-  costs the same as a target call. Speculation cannot win when that is true —
-  it needs `draft_cost << target_cost`.
-- Per iteration: 4 draft forwards (71.6 ms) + one verify (21.5 ms) = 93 ms for
-  ~4.4 tokens = 21 ms/token, against a baseline of 18.3 ms/token. Predicted
-  0.87x, measured 0.88x.
+### Does the cost model explain it?
 
-Acceptance rates are healthy (0.84-0.92) and target forwards drop 4.3x
-(129 → 30), so the *algorithm* is doing its job. The wall clock does not follow
-because the cost model is wrong on this stack, not because the speculation is
-ineffective.
+| draft | acceptance | predicted | measured |
+|---|---|---|---|
+| Qwen2.5-1.5B | 0.911 | 1.93x | 2.03x |
+| Qwen2.5-0.5B | 0.798 | 1.89x | 2.25x |
+| Qwen2.5-Coder-1.5B | 0.825 | 1.63x | 1.91x |
 
-Corroboration that this is overhead rather than compute: the target's 5-token
-verification costs 21.5 ms against 18.3 ms for one token — 5x the arithmetic for
-1.17x the time. Sampling is nowhere near the critical path (`multinomial`
-0.09 ms, `verify_and_correct` 0.04 ms).
+Close, and consistently *under* — because the prediction assumes each proposal
+is accepted independently, `(1 - a^(γ+1)) / (1 - a)`. Real acceptance is bursty:
+the 0.5B emitted 4.13 tokens per iteration where independence predicts 3.35.
+Runs of easy tokens get accepted together, which is a free bonus the naive model
+does not capture — and another reason the controller should read measured
+acceptance rather than infer throughput from a formula.
 
-Anything measured here must be warmed up first. A cold first pass reports the
-baseline at 17.5 tok/s against a steady-state 54.2 tok/s, which is enough to
-invert the conclusion entirely.
+### Where the rest of the time goes
+
+The brief flags that switching overhead can silently eat the gains, so it is
+itemised rather than assumed. One `γ=4` iteration, compiled:
+
+| | ms |
+|---|---|
+| 4 draft forwards + 1 verification | 23.251 |
+| `crop_cache`, 14B target (48 layers) | 0.169 |
+| `crop_cache`, 1.5B draft (28 layers) | 0.099 |
+| `verify_and_correct` (incl. host syncs) | 0.036 |
+| `logits_to_probs` (5 × 151936) | 0.029 |
+
+Everything that is not a forward pass comes to **0.33 ms, about 1.4%**. The
+accept/reject kernel and the softmax over a 152k vocabulary are nowhere near
+the critical path; rollback costs one counter write per layer and scales with
+depth, which is visible but small.
+
+### Caveats worth keeping
+
+- **Warm-up dominates a cold run.** The discarded rep is not decoration: it
+  reported 0.49x and 7.64x for two drafts that both settle near 2.0x. An
+  earlier version of this benchmark without it reported a 2.15x that was
+  entirely warm-up.
+- **Eager Coder-1.5B measured 14.13 ms/forward here**, against 22.41 ms for the
+  architecturally identical 1.5B and 22.53 ms for itself in a previous run.
+  That cell reflects GPU clock state, not the model. Its compiled number
+  (2.74 ms) matches its twin exactly, as it should.
+- **The baseline disagrees with itself.** Across three identical target-only
+  runs, two produced a different token at position 118 than the third. No
+  speculation involved — see [the bf16
+  section](#what-exactness-costs-in-bf16).
 
 ## Layout
 
