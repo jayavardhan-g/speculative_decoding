@@ -44,3 +44,6 @@ wandb/
 
 # --- OS ---
 .DS_Store
+
+# Locally staged model weights (see SETUP.md) -- large, regenerable
+.hf-cache/

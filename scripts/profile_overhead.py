@@ -70,6 +70,22 @@ def bench_forward(model, pool, role: str, prompt_ids, n_new: int) -> float:
     return timeit(step)
 
 
+def describe_divergence(tokens: list[int], reference: list[int]) -> str:
+    """Where greedy output stopped agreeing with the baseline, if it did.
+
+    Under greedy decoding a single flipped argmax sends the whole remaining
+    sequence somewhere else, so a bare MISMATCH says nothing about severity.
+    Diverging at token 2 is a broken engine; diverging at token 60 after a long
+    identical prefix is bf16 noise crossing a near-tie, which is a different
+    problem with a different fix.
+    """
+    if tokens == reference:
+        return "MATCH"
+    n = min(len(tokens), len(reference))
+    i = next((k for k in range(n) if tokens[k] != reference[k]), n)
+    return f"*** DIVERGES AT {i}/{len(reference)} ({tokens[i:i+1]} vs {reference[i:i+1]}) ***"
+
+
 def roles(target, drafts) -> list[tuple[object, str]]:
     """Every model with the cache role it uses throughout this script."""
     return [(target, "target")] + [(d, "draft") for d in drafts.values()]
@@ -159,37 +175,55 @@ def end_to_end(title, target, drafts, pool, prompt_ids, cfg, gamma, max_new, rep
         name: SpeculativeDecoder(target, draft, gamma=gamma, caches=pool)
         for name, draft in drafts.items()
     }
+    # The baseline must be projected onto the same canonical vocabulary the
+    # decoders use, or the greedy comparison below is between distributions
+    # over different id spaces and proves nothing either way.
+    canonical = min(d.vocab_size for d in decoders.values())
     baselines: list[float] = []
     per_draft: dict[str, list[float]] = {name: [] for name in decoders}
     accept: dict[str, list[float]] = {name: [] for name in decoders}
     reference: list[int] | None = None
 
-    for rep in range(reps):
+    # Rep 0 is a throwaway. warmup_decode captures the graphs, but the first
+    # pass through the *end-to-end* path at the real prompt length still pays
+    # one-off costs, and it pays them unevenly across the pool: an earlier run
+    # of this script reported 0.49x and 7.44x for two drafts in the same rep,
+    # then 2.03x and 1.91x for the same two drafts in every rep after.
+    for rep in range(-1, reps):
+        warming = rep < 0
+        label = "warmup" if warming else f"rep{rep}"
         base = generate_baseline(
             target,
             prompt_ids,
             max_new_tokens=max_new,
             cfg=cfg,
+            vocab_size=canonical,
             cache=pool.acquire(target.model, "target"),
         )
-        baselines.append(base.tokens_per_second)
+        if not warming:
+            baselines.append(base.tokens_per_second)
         reference = reference if reference is not None else base.tokens
-        drift = "" if base.tokens == reference else "  <- baseline not repeatable!"
+        # The baseline is compared against its own first run. It has no
+        # speculation in it at all, so anything but MATCH here means the target
+        # is not reproducible run to run, and every other comparison below is
+        # measuring that rather than the engine.
+        drift = "" if base.tokens == reference else f"  <- NOT REPEATABLE: {describe_divergence(base.tokens, reference)}"
         print(
-            f"  rep{rep} {'baseline':24} {base.tokens_per_second:7.1f} tok/s "
+            f"  {label:6} {'baseline':24} {base.tokens_per_second:7.1f} tok/s "
             f"({base.elapsed_s * 1000 / base.n_target_forwards:6.2f} ms/forward){drift}",
             flush=True,
         )
         for name, dec in decoders.items():
             r = dec.generate(prompt_ids, max_new_tokens=max_new, cfg=cfg)
             s = r.extra["stats"]
-            per_draft[name].append(r.tokens_per_second)
-            accept[name].append(s.acceptance_rate)
-            match = "MATCH" if r.tokens == reference else "*** MISMATCH ***"
+            if not warming:
+                per_draft[name].append(r.tokens_per_second)
+                accept[name].append(s.acceptance_rate)
             print(
-                f"  rep{rep} {name:24} {r.tokens_per_second:7.1f} tok/s "
+                f"  {label:6} {name:24} {r.tokens_per_second:7.1f} tok/s "
                 f"({r.tokens_per_second / base.tokens_per_second:.2f}x)  "
-                f"accept={s.acceptance_rate:.3f}  iters={s.n_iterations}  {match}",
+                f"accept={s.acceptance_rate:.3f}  iters={s.n_iterations}  "
+                f"{describe_divergence(r.tokens, reference)}",
                 flush=True,
             )
     return {"baseline": max(baselines)} | {

@@ -25,7 +25,7 @@ the eager guarantees there are still measured eagerly.
 from __future__ import annotations
 
 import pytest
-import torch
+from conftest import divergence_report
 
 from specdec.baseline import generate_baseline
 from specdec.cache_utils import CachePool
@@ -105,6 +105,7 @@ def test_compiled_speculative_matches_compiled_baseline(
     """
     cfg = SamplingConfig(temperature=0.0)
     eos = {tokenizer.eos_token_id}
+    canonical = min([real_target.vocab_size, *(d.vocab_size for d in real_drafts.values())])
 
     for domain, prompt_ids in real_prompts.items():
         reference = generate_baseline(
@@ -113,6 +114,7 @@ def test_compiled_speculative_matches_compiled_baseline(
             max_new_tokens=MAX_NEW,
             cfg=cfg,
             eos_token_ids=eos,
+            vocab_size=canonical,
             cache=compiled_pool.acquire(real_target.model, "target"),
         )
         for name, draft in real_drafts.items():
@@ -123,8 +125,7 @@ def test_compiled_speculative_matches_compiled_baseline(
             assert result.tokens == reference.tokens, (
                 f"{name} @ gamma={gamma} on {domain!r} diverged from the compiled "
                 f"target-only baseline:\n"
-                f"  speculative: {tokenizer.decode(result.tokens)!r}\n"
-                f"  target-only: {tokenizer.decode(reference.tokens)!r}"
+                + divergence_report(result.tokens, reference.tokens, tokenizer)
             )
 
 

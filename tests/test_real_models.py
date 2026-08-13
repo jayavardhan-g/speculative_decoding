@@ -12,7 +12,7 @@ from __future__ import annotations
 
 import pytest
 
-from conftest import REAL_PROMPTS
+from conftest import REAL_PROMPTS, divergence_report
 
 from specdec.baseline import generate_baseline
 from specdec.compile_utils import is_compiled
@@ -42,17 +42,27 @@ def test_greedy_matches_target_only(real_target, real_drafts, real_prompts, toke
     prompt_ids = real_prompts[domain]
     eos = {tokenizer.eos_token_id}
 
+    # Both sides must be projected onto the same canonical vocabulary. The
+    # target's embedding is wider than the drafts' (152064 vs 151936), and
+    # comparing a baseline sampled over the full width against a speculative
+    # run sampled over the narrow one proves nothing about either.
+    canonical = min([real_target.vocab_size, *(d.vocab_size for d in real_drafts.values())])
     reference = generate_baseline(
-        real_target, prompt_ids, max_new_tokens=64, cfg=cfg, eos_token_ids=eos
+        real_target,
+        prompt_ids,
+        max_new_tokens=64,
+        cfg=cfg,
+        eos_token_ids=eos,
+        vocab_size=canonical,
     )
 
     for name, draft in real_drafts.items():
         decoder = SpeculativeDecoder(real_target, draft, gamma=gamma, eos_token_ids=eos)
+        assert decoder.vocab_size == canonical
         result = decoder.generate(prompt_ids, max_new_tokens=64, cfg=cfg)
         assert result.tokens == reference.tokens, (
             f"{name} @ gamma={gamma} on {domain!r} diverged from target-only greedy:\n"
-            f"  speculative: {tokenizer.decode(result.tokens)!r}\n"
-            f"  target-only: {tokenizer.decode(reference.tokens)!r}"
+            + divergence_report(result.tokens, reference.tokens, tokenizer)
         )
 
 

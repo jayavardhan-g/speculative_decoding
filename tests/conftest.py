@@ -82,6 +82,27 @@ REAL_PROMPTS = {
 }
 
 
+def divergence_report(tokens, reference, tokenizer=None) -> str:
+    """Describe where greedy output stopped matching, for assertion messages.
+
+    Under greedy decoding one flipped argmax redirects everything after it, so
+    a bare "not equal" hides the only thing worth knowing: diverging at token 2
+    is a broken engine, while diverging at token 60 after a long identical
+    prefix is bf16 noise crossing a near-tie. Different problems, different
+    fixes.
+    """
+    if tokens == reference:
+        return "identical"
+    n = min(len(tokens), len(reference))
+    i = next((k for k in range(n) if tokens[k] != reference[k]), n)
+    out = [f"diverges at token {i} of {len(reference)}: {tokens[i:i + 1]} vs {reference[i:i + 1]}"]
+    if tokenizer is not None:
+        out.append(f"  common prefix: {tokenizer.decode(reference[:i])!r}")
+        out.append(f"  then got     : {tokenizer.decode(tokens[i:i + 12])!r}")
+        out.append(f"  expected     : {tokenizer.decode(reference[i:i + 12])!r}")
+    return "\n".join(out)
+
+
 @pytest.fixture(scope="session")
 def real_device() -> torch.device:
     if not torch.cuda.is_available():

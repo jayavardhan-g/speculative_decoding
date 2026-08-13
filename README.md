@@ -18,6 +18,12 @@ runtime decision rather than a deployment-time one.
 plus the target-only reference it is verified against. Adaptive switching is
 Phase 2.
 
+Phase 0 finished correct but *slower than the baseline*, for a reason that had
+nothing to do with the algorithm — see [Making it actually
+faster](#making-it-actually-faster). Fixing that came first, because a
+controller that switches between drafts is pointless while there is no speedup
+for it to be adaptive about.
+
 ## The correctness property
 
 Speculative decoding must never change the output distribution — it only
@@ -122,12 +128,16 @@ tests/                see "Tests" below
 
 ## The model pool
 
-| role | model | note |
-|---|---|---|
-| target | `Qwen2.5-7B-Instruct` | |
-| draft | `Qwen2.5-1.5B-Instruct` | general, higher acceptance, costlier proposals |
-| draft | `Qwen2.5-0.5B-Instruct` | general, cheaper proposals, lower acceptance |
-| draft | `Qwen2.5-Coder-1.5B-Instruct` | code-specialised |
+| role | model | layers | note |
+|---|---|---|---|
+| target | `Qwen2.5-14B-Instruct` | 48 | default |
+| target | `Qwen2.5-7B-Instruct` | 28 | small-target comparison |
+| draft | `Qwen2.5-1.5B-Instruct` | 28 | general, higher acceptance, costlier proposals |
+| draft | `Qwen2.5-0.5B-Instruct` | 24 | general, cheaper proposals, lower acceptance |
+| draft | `Qwen2.5-Coder-1.5B-Instruct` | 28 | code-specialised |
+
+The layer column is there because it turned out to matter more than parameter
+count — see below.
 
 Every draft must share the target's tokenizer exactly — the accept/reject test
 compares `p(x)` and `q(x)` over a common token id space, so differing

@@ -26,15 +26,24 @@ The pool is declared in `configs/models.yaml`. Fetch it with:
 python scripts/download_models.py
 ```
 
-Roughly 22 GB total (7B target plus three sub-2B drafts). On this machine
-`HF_HOME` already points at `/mnt/warm_storage/jayavardhan/tools/huggingface`,
-which is where the weights land — **not** the project directory, and not `/data`.
+Roughly 50 GB for everything declared: the 14B default target, the 7B
+comparison target, and three sub-2B drafts. On this machine `HF_HOME` already
+points at `/mnt/warm_storage/jayavardhan/tools/huggingface`, which is where the
+weights land — **not** the project directory, and not `/data`.
+
+That mount reads at tens of MB/s, so a cold load of the 14B takes **20–40
+minutes** and everything after it is fast (the page cache holds the weights).
+Structure GPU work as one long-lived process that sweeps every configuration,
+not as many short ones that each reload the pool — which is why
+`scripts/demo.py` takes `--all-drafts` and `scripts/profile_overhead.py` does
+its whole sweep in a single run.
 
 ## GPU
 
-Single GPU, bf16, batch size 1. The pool is small enough that the target and
-all three drafts fit resident on one H200 simultaneously (~22 GB of weights
-plus KV cache), which is what Phase 2's runtime switching needs.
+Single GPU, bf16, batch size 1. Target plus all three drafts stay resident on
+one H200 simultaneously (~36 GB of weights, plus a preallocated KV cache per
+model), which is what Phase 2's runtime switching needs — swapping weights per
+request would cost more than speculation saves.
 
 Pick a free GPU before running anything:
 
@@ -55,3 +64,21 @@ pytest -m gpu               # real Qwen2.5 weights, needs a GPU
 The default run needs neither a GPU nor any downloaded weights: the heavy
 correctness tests deliberately use tiny randomly-initialised models so they can
 draw enough samples to have real statistical power.
+
+`-m gpu` covers both engines: `test_real_models.py` checks the eager
+guarantees, `test_compiled_correctness.py` the compiled ones. They share one
+model load via session-scoped fixtures, so run them together rather than
+separately.
+
+## Benchmarking
+
+```bash
+python scripts/profile_overhead.py --gamma 4 --reps 3   # eager vs compiled, full breakdown
+python scripts/demo.py --all-drafts --compile           # side-by-side, eyeballable output
+```
+
+Both compile the decode step, which takes a few minutes up front for a 48-layer
+target and must happen *before* anything is timed. A cold first pass reports
+the baseline at roughly a third of its steady-state throughput, which is more
+than enough to invert the conclusion — so every timed path here warms up first,
+and repeats round-robin rather than one configuration at a time.
