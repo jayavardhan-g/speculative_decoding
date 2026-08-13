@@ -13,10 +13,26 @@
 #     acceptance rate genuinely varies by domain and adaptive switching has
 #     something real to exploit in Phase 3.
 
-target:
-  name: qwen2.5-7b
-  hf_id: Qwen/Qwen2.5-7B-Instruct
-  note: "Embedding width 152064 (padded); drafts pad to 151936. See sampling.align_vocab."
+# Which target `load_model("target")` resolves to. Speculative decoding only
+# pays off when a draft call is much cheaper than a target call, and at batch
+# size 1 that ratio is set by *depth*, not parameter count -- see the note on
+# qwen2.5-7b below.
+default_target: qwen2.5-14b
+
+targets:
+  - name: qwen2.5-14b
+    hf_id: Qwen/Qwen2.5-14B-Instruct
+    note: >-
+      48 layers, so 2.0x the depth of the 0.5B draft and 1.7x the 1.5B drafts.
+      Embedding width 152064 (padded); drafts pad to 151936. See
+      sampling.align_vocab.
+
+  - name: qwen2.5-7b
+    hf_id: Qwen/Qwen2.5-7B-Instruct
+    note: >-
+      28 layers -- the same depth as both 1.5B drafts, which is why the first
+      Phase 0 benchmark came out below 1.0x. Kept as the small-target
+      comparison point, not as the default.
 
 drafts:
   - name: qwen2.5-1.5b

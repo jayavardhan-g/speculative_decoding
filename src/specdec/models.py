@@ -37,24 +37,45 @@ class LoadedModel:
     def name(self) -> str:
         return self.spec.name
 
+    @property
+    def n_layers(self) -> int:
+        """Decoder depth.
+
+        Worth having to hand: at batch size 1 an uncompiled forward costs
+        roughly ``n_layers x (per-layer launch overhead)`` and barely notices
+        hidden size, so this -- not parameter count -- predicts whether a
+        draft/target pairing can pay off before compilation.
+        """
+        return int(self.model.config.get_text_config().num_hidden_layers)
+
 
 @functools.lru_cache(maxsize=1)
 def load_registry(path: Path = CONFIG_PATH) -> dict[str, ModelSpec]:
     raw = yaml.safe_load(path.read_text())
     specs = {}
-    for role in ("target", "drafts"):
-        entries = raw[role]
+    for key, role in (("targets", "target"), ("drafts", "draft")):
+        entries = raw[key]
         if isinstance(entries, dict):
             entries = [entries]
         for entry in entries:
             spec = ModelSpec(
                 name=entry["name"],
                 hf_id=entry["hf_id"],
-                role="target" if role == "target" else "draft",
+                role=role,
                 note=entry.get("note", ""),
             )
             specs[spec.name] = spec
     return specs
+
+
+@functools.lru_cache(maxsize=1)
+def default_target_name(path: Path = CONFIG_PATH) -> str:
+    """Name of the target ``load_model("target")`` resolves to."""
+    name = yaml.safe_load(path.read_text())["default_target"]
+    spec = load_registry(path).get(name)
+    if spec is None or spec.role != "target":
+        raise ValueError(f"default_target {name!r} is not one of the declared targets")
+    return name
 
 
 def get_spec(name: str) -> ModelSpec:
@@ -76,10 +97,7 @@ def load_tokenizer(name: str = "target") -> AutoTokenizer:
 
 
 def _target_spec() -> ModelSpec:
-    for spec in load_registry().values():
-        if spec.role == "target":
-            return spec
-    raise RuntimeError("no target model in registry")
+    return load_registry()[default_target_name()]
 
 
 def load_model(

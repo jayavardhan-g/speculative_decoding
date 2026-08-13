@@ -38,7 +38,8 @@ from dataclasses import dataclass
 import torch
 
 from .baseline import GenerationResult
-from .cache_utils import cache_length, crop_cache, forward_with_cache, new_cache
+from .cache_utils import CachePool, cache_length, crop_cache, forward_with_cache
+from .compile_utils import compile_decode
 from .models import LoadedModel
 from .sampling import (
     SamplingConfig,
@@ -156,6 +157,7 @@ class SpeculativeDecoder:
         draft: LoadedModel,
         gamma: int = 4,
         eos_token_ids: set[int] | None = None,
+        caches: CachePool | None = None,
     ) -> None:
         if gamma < 1:
             raise ValueError(f"gamma (draft depth) must be >= 1, got {gamma}")
@@ -163,11 +165,67 @@ class SpeculativeDecoder:
         self.draft = draft
         self.gamma = gamma
         self.eos_token_ids = eos_token_ids or set()
+        # Share one cache per model across every decoder built on it, so that
+        # switching drafts does not disturb the target's cache (or its captured
+        # graphs). Defaults to a private pool of plain DynamicCaches.
+        self.caches = caches if caches is not None else CachePool()
         # Canonical token id space: the *narrowest* embedding in the pair. Any
         # id the target emits is fed back into the draft on the next iteration,
         # so the target must not be able to emit an id the draft has no
         # embedding row for. See sampling.align_vocab.
         self.vocab_size = min(target.vocab_size, draft.vocab_size)
+
+    @property
+    def decode_shapes(self) -> dict[str, frozenset[int]]:
+        """Input lengths each model sees during decoding, target and draft.
+
+        The loop is arranged so these are a small fixed set rather than
+        whatever the arithmetic happens to produce, which is what makes the
+        steps capturable as CUDA graphs:
+
+        * **target, ``gamma + 1``** -- verification always feeds the last
+          committed token plus every proposal. It is the last committed token
+          rather than the next one because the target's cache is deliberately
+          left one position short: row 0 of the result is then the target's
+          distribution at the first drafted position.
+        * **draft, 1** -- one token per proposal, and one to re-enter the loop
+          on after a rejection.
+        * **draft, 2** -- the exception. When all ``gamma`` proposals are
+          accepted, the draft never ran a forward over the last of them, so it
+          re-enters two tokens behind and has to catch up.
+
+        Prefill is deliberately absent: its length is whatever the prompt is,
+        so it stays eager.
+        """
+        return {"target": frozenset({self.gamma + 1}), "draft": frozenset({1, 2})}
+
+    def compile(self, mode: str = "reduce-overhead", include_baseline: bool = True) -> None:
+        """Capture the fixed-shape decode steps for both models.
+
+        Args:
+            mode: passed through to ``torch.compile``. See
+                :func:`specdec.compile_utils.compile_decode`.
+            include_baseline: also capture the target at length 1, which is the
+                shape plain target-only decoding uses. On by default because
+                the comparison is only fair if both sides get the same
+                treatment -- a compiled speculative run measured against an
+                uncompiled baseline would show a speedup that is entirely the
+                compiler's.
+
+        Compilation is lazy: the first call at each shape pays it. Use
+        :func:`specdec.compile_utils.warmup_decode`, or simply generate a few
+        tokens, before timing anything.
+        """
+        if self.caches.max_length is None:
+            raise ValueError(
+                "CUDA graph capture needs static K/V addresses; build the decoder with "
+                "caches=CachePool(max_length=...) rather than the default dynamic pool"
+            )
+        target_shapes = set(self.decode_shapes["target"])
+        if include_baseline:
+            target_shapes.add(1)
+        compile_decode(self.target.model, target_shapes, mode=mode)
+        compile_decode(self.draft.model, self.decode_shapes["draft"], mode=mode)
 
     @torch.inference_mode()
     def generate(
@@ -182,8 +240,8 @@ class SpeculativeDecoder:
         device = prompt_ids.device
         stats = SpecStats()
 
-        target_cache = new_cache()
-        draft_cache = new_cache()
+        target_cache = self.caches.acquire(self.target.model, "target")
+        draft_cache = self.caches.acquire(self.draft.model, "draft")
         cur_ids = prompt_ids.clone()
         prompt_len = int(cur_ids.numel())
         n_target_fwd = n_draft_fwd = 0
@@ -192,6 +250,20 @@ class SpeculativeDecoder:
         if device.type == "cuda":
             torch.cuda.synchronize()
         t0 = time.perf_counter()
+
+        # Prefill both models over the prompt *minus its last token*. Holding
+        # that token back is what makes every later step a fixed shape: the
+        # target then always enters verification one position behind the
+        # sequence, so it feeds exactly (last committed token + gamma
+        # proposals), and the draft always enters one position behind too, so
+        # it feeds exactly one token. Prefill itself is the only
+        # variable-length forward, and it runs once.
+        prefill = cur_ids[: prompt_len - 1]
+        if prefill.numel():
+            forward_with_cache(self.target.model, target_cache, prefill, 0)
+            forward_with_cache(self.draft.model, draft_cache, prefill, 0)
+            n_target_fwd += 1
+            n_draft_fwd += 1
 
         while int(cur_ids.numel()) - prompt_len < max_new_tokens and not hit_eos:
             seq_len = int(cur_ids.numel())
@@ -214,7 +286,9 @@ class SpeculativeDecoder:
             proposals = torch.stack(draft_tokens)
             q_probs = torch.stack(q_rows)
 
-            # --- 2. Verify phase: one target pass over prefix + all proposals. -
+            # --- 2. Verify phase: one target pass over the proposals. ---------
+            # The cache sits at seq_len - 1, so this feeds the last committed
+            # token plus all gamma proposals: gamma + 1 tokens, every time.
             t_len = cache_length(target_cache)
             feed = torch.cat([cur_ids[t_len:], proposals])
             logits = forward_with_cache(self.target.model, target_cache, feed, t_len)

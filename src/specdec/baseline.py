@@ -11,7 +11,7 @@ from dataclasses import dataclass, field
 
 import torch
 
-from .cache_utils import cache_length, forward_with_cache, new_cache
+from .cache_utils import KVCache, cache_length, forward_with_cache, new_cache, reset_cache
 from .models import LoadedModel
 from .sampling import SamplingConfig, align_vocab, logits_to_probs, sample_from_probs
 
@@ -44,6 +44,7 @@ def generate_baseline(
     eos_token_ids: set[int] | None = None,
     generator: torch.Generator | None = None,
     vocab_size: int | None = None,
+    cache: KVCache | None = None,
 ) -> GenerationResult:
     """Plain one-token-at-a-time decoding from ``target``.
 
@@ -53,13 +54,20 @@ def generate_baseline(
             ``vocab_size``, otherwise the two paths are sampling from
             distributions over different id spaces and any equality claim
             between them is vacuous. Defaults to the target's own width.
+        cache: cache to decode into, emptied first. Pass the one the target's
+            captured graphs were recorded against -- usually straight from a
+            ``CachePool`` -- when comparing against a compiled speculative run.
+            Defaults to a fresh ``DynamicCache``.
     """
     import time
 
     eos_token_ids = eos_token_ids or set()
     vocab_size = vocab_size or target.vocab_size
     device = prompt_ids.device
-    cache = new_cache()
+    if cache is None:
+        cache = new_cache()
+    else:
+        reset_cache(cache)
     out_tokens: list[int] = []
 
     torch.cuda.synchronize() if device.type == "cuda" else None

@@ -203,7 +203,11 @@ def test_stats_are_self_consistent(tiny_target, tiny_draft, tiny_prompt):
     assert s.n_accepted == sum(s.accepted_per_iteration)
     assert 0.0 <= s.acceptance_rate <= 1.0
     assert all(0 <= n <= 4 for n in s.accepted_per_iteration)
-    assert result.n_target_forwards == s.n_iterations
+    # One verification pass per iteration, plus the one prefill. Prefill is a
+    # separate pass rather than being folded into the first verification so
+    # that every verification is the same shape and can be graph-captured.
+    assert result.n_target_forwards == s.n_iterations + 1
+    assert result.n_draft_forwards == 4 * s.n_iterations + 1
     # Speculation is only worth anything if it beats one token per target pass.
     assert s.mean_accepted_per_iteration >= 1.0
 

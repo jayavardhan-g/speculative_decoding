@@ -1,12 +1,23 @@
 #!/usr/bin/env python
-"""Where does the time actually go?
+"""Where does the time actually go, and what does compiling the step change?
 
 The project brief flags "draft-switching overhead can silently eat the gains it
 is supposed to produce -- measure it, don't assume it's negligible". This is the
-measurement. It also answers the prior question: is speculative decoding even
-winning on this stack, and if not, which component is responsible?
+measurement, and the first run of it found something worse than eaten gains:
+speculative decoding was *slower* than the baseline, because at batch size 1 an
+eager forward costs ``n_layers x (launch overhead)`` and barely notices model
+size, so a small draft was no cheaper than the large target.
 
-Everything runs in one process because loading the pool costs ~15 minutes.
+So the script now reports both regimes side by side:
+
+* per-model forward cost, eager and compiled, divided by layer count -- the
+  eager column should be flat across models and the compiled column should not
+* a cost-model prediction of the speedup, to check the end-to-end number is
+  understood rather than merely observed
+* end-to-end throughput, round robin over the pool, with greedy output compared
+  against the baseline token for token
+
+Everything runs in one process because loading the pool costs minutes.
 """
 
 from __future__ import annotations
@@ -17,7 +28,8 @@ import time
 import torch
 
 from specdec.baseline import generate_baseline
-from specdec.cache_utils import cache_length, forward_with_cache, new_cache
+from specdec.cache_utils import CachePool, cache_length, crop_cache, forward_with_cache
+from specdec.compile_utils import compile_decode, warmup_decode
 from specdec.models import load_model, load_registry, load_tokenizer
 from specdec.sampling import SamplingConfig, align_vocab, logits_to_probs
 from specdec.speculative import SpeculativeDecoder, verify_and_correct
@@ -26,7 +38,7 @@ PROMPT = "Write a Python function that checks whether a string is a palindrome."
 
 
 def timeit(fn, n: int = 30, warmup: int = 5) -> float:
-    """Median-ish wall time per call in milliseconds."""
+    """Mean wall time per call in milliseconds."""
     for _ in range(warmup):
         fn()
     torch.cuda.synchronize()
@@ -37,59 +49,123 @@ def timeit(fn, n: int = 30, warmup: int = 5) -> float:
     return (time.perf_counter() - t0) / n * 1000
 
 
-def bench_forward(model, prompt_ids, n_new: int) -> float:
-    """Time one forward of `n_new` tokens against a warm cache."""
-    cache = new_cache()
-    forward_with_cache(model.model, cache, prompt_ids, 0)
+def bench_forward(model, pool, role: str, prompt_ids, n_new: int) -> float:
+    """Time one forward of ``n_new`` tokens against a warm cache.
+
+    ``role`` must be the one the end-to-end run uses for this model, so that
+    both go through the same cache. A second cache would mean a second set of
+    K/V addresses, and a captured graph belongs to the addresses it recorded
+    against -- alternating between two would force a re-record on every call
+    and quietly measure recording rather than execution.
+    """
+    cache = pool.acquire(model, role)
+    forward_with_cache(model, cache, prompt_ids, 0)
     base_len = cache_length(cache)
     tokens = torch.full((n_new,), 100, dtype=torch.long, device=prompt_ids.device)
 
     def step():
-        # Re-crop each time so every call sees the same cache length.
-        if cache_length(cache) > base_len:
-            cache.crop(base_len - cache_length(cache))
-        forward_with_cache(model.model, cache, tokens, base_len)
+        crop_cache(cache, base_len)  # so every call sees the same cache length
+        forward_with_cache(model, cache, tokens, base_len)
 
     return timeit(step)
 
 
-def check_drafts_differ(target, drafts, prompt_ids, gamma: int) -> None:
-    """Confirm each draft really is a distinct model producing distinct proposals.
+def roles(target, drafts) -> list[tuple[object, str]]:
+    """Every model with the cache role it uses throughout this script."""
+    return [(target, "target")] + [(d, "draft") for d in drafts.values()]
 
-    Two drafts reporting identical acceptance statistics is either a genuine
-    coincidence on very predictable text or a sign the pool is not being
-    swapped at all. Cheap to check, so check.
+
+def forward_table(title: str, target, drafts, pool, prompt_ids, verify_width: int) -> dict:
+    """Per-model forward cost, normalised by depth."""
+    print(f"\n--- forward cost, {title} (batch 1) ---")
+    print(f"  {'model':24} {'layers':>6} {'1 tok':>9} {'ms/layer':>9} {f'{verify_width} tok':>9}")
+    costs = {}
+    for lm, role in roles(target, drafts):
+        one = bench_forward(lm.model, pool, role, prompt_ids, 1)
+        wide = bench_forward(lm.model, pool, role, prompt_ids, verify_width)
+        costs[lm.name] = (one, wide)
+        print(f"  {lm.name:24} {lm.n_layers:6} {one:9.2f} {one / lm.n_layers:9.3f} {wide:9.2f}")
+    return costs
+
+
+def predict_speedup(costs, target_name, draft_name, gamma, accept_rate) -> float:
+    """What the component timings say the end-to-end speedup should be.
+
+    Expected tokens per iteration for acceptance rate ``a`` is the usual
+    ``(1 - a^(gamma+1)) / (1 - a)``: each proposal is accepted independently
+    with probability ``a``, and one bonus or correction token always follows.
     """
-    print("\n--- draft proposals on the same prefix (greedy) ---")
-    cfg = SamplingConfig(temperature=0.0)
-    seqs = {}
-    for name, draft in drafts.items():
-        cache = new_cache()
-        ids = prompt_ids.clone()
-        proposed = []
-        for _ in range(gamma * 4):
-            pos = cache_length(cache)
-            logits = forward_with_cache(draft.model, cache, ids[pos:], pos)[-1]
-            probs = logits_to_probs(align_vocab(logits, draft.vocab_size), cfg)
-            tok = probs.argmax()
-            proposed.append(int(tok))
-            ids = torch.cat([ids, tok.view(1)])
-        seqs[name] = proposed
-        print(f"  {name:22} {proposed[:16]}")
+    draft_one = costs[draft_name][0]
+    target_one, target_wide = costs[target_name]
+    a = min(accept_rate, 0.999999)
+    tokens = (1 - a ** (gamma + 1)) / (1 - a)
+    spec_ms_per_token = (gamma * draft_one + target_wide) / tokens
+    return target_one / spec_ms_per_token
 
-    names = list(seqs)
-    for i in range(len(names)):
-        for j in range(i + 1, len(names)):
-            same = seqs[names[i]] == seqs[names[j]]
-            print(f"  {names[i]} == {names[j]} ? {same}")
-    print(f"  id() distinct: {len({id(d.model) for d in drafts.values()}) == len(drafts)}")
+
+def end_to_end(title, target, drafts, pool, prompt_ids, cfg, gamma, max_new, reps) -> dict:
+    """Round robin: baseline and every draft, interleaved and repeated.
+
+    A single pass through the pool cannot tell a genuinely faster draft apart
+    from one that merely ran later, after clocks and the caching allocator had
+    settled -- an early version of this script reported a 2.15x that was
+    entirely warmup.
+    """
+    print(f"\n--- end to end, {title} ({reps} reps, round robin, gamma={gamma}) ---", flush=True)
+    decoders = {
+        name: SpeculativeDecoder(target, draft, gamma=gamma, caches=pool)
+        for name, draft in drafts.items()
+    }
+    baselines: list[float] = []
+    per_draft: dict[str, list[float]] = {name: [] for name in decoders}
+    accept: dict[str, list[float]] = {name: [] for name in decoders}
+    reference: list[int] | None = None
+
+    for rep in range(reps):
+        base = generate_baseline(
+            target,
+            prompt_ids,
+            max_new_tokens=max_new,
+            cfg=cfg,
+            cache=pool.acquire(target.model, "target"),
+        )
+        baselines.append(base.tokens_per_second)
+        reference = reference if reference is not None else base.tokens
+        drift = "" if base.tokens == reference else "  <- baseline not repeatable!"
+        print(
+            f"  rep{rep} {'baseline':24} {base.tokens_per_second:7.1f} tok/s "
+            f"({base.elapsed_s * 1000 / base.n_target_forwards:6.2f} ms/forward){drift}",
+            flush=True,
+        )
+        for name, dec in decoders.items():
+            r = dec.generate(prompt_ids, max_new_tokens=max_new, cfg=cfg)
+            s = r.extra["stats"]
+            per_draft[name].append(r.tokens_per_second)
+            accept[name].append(s.acceptance_rate)
+            match = "MATCH" if r.tokens == reference else "*** MISMATCH ***"
+            print(
+                f"  rep{rep} {name:24} {r.tokens_per_second:7.1f} tok/s "
+                f"({r.tokens_per_second / base.tokens_per_second:.2f}x)  "
+                f"accept={s.acceptance_rate:.3f}  iters={s.n_iterations}  {match}",
+                flush=True,
+            )
+    return {"baseline": max(baselines)} | {
+        n: (max(v), sum(accept[n]) / len(accept[n])) for n, v in per_draft.items()
+    }
 
 
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--gamma", type=int, default=4)
     parser.add_argument("--max-new-tokens", type=int, default=128)
+    parser.add_argument("--reps", type=int, default=3)
+    parser.add_argument("--max-cache-len", type=int, default=2048)
     parser.add_argument("--device", default="cuda")
+    parser.add_argument(
+        "--skip-eager",
+        action="store_true",
+        help="skip the uncompiled measurements, which are slow and already reported",
+    )
     args = parser.parse_args()
 
     device = torch.device(args.device)
@@ -107,121 +183,62 @@ def main() -> int:
         for s in load_registry().values()
         if s.role == "draft"
     }
-    print(f"loaded target + {len(drafts)} drafts\n")
+    print(f"target {target.name} ({target.n_layers} layers) + {len(drafts)} drafts\n", flush=True)
 
-    check_drafts_differ(target, drafts, prompt_ids, args.gamma)
-
-    # ---- component timings -------------------------------------------------
-    print("\n--- component timings (ms per call) ---")
-    t1 = bench_forward(target, prompt_ids, 1)
-    tg = bench_forward(target, prompt_ids, args.gamma + 1)
-    print(f"  target forward, 1 token        : {t1:7.2f}")
-    print(f"  target forward, {args.gamma + 1} tokens       : {tg:7.2f}")
-    for name, draft in drafts.items():
-        d1 = bench_forward(draft, prompt_ids, 1)
-        print(f"  draft forward, 1 token [{name:18}]: {d1:7.2f}")
-
-    vocab = min(target.vocab_size, min(d.vocab_size for d in drafts.values()))
-    logits = torch.randn(args.gamma + 1, target.vocab_size, device=device, dtype=torch.bfloat16)
-    ms = timeit(lambda: logits_to_probs(align_vocab(logits, vocab), cfg))
-    print(f"  logits_to_probs ({args.gamma + 1}x{vocab})  : {ms:7.2f}")
-
-    p = torch.rand(args.gamma + 1, vocab, device=device)
-    p /= p.sum(-1, keepdim=True)
-    q = torch.rand(args.gamma, vocab, device=device)
-    q /= q.sum(-1, keepdim=True)
-    props = torch.randint(0, vocab, (args.gamma,), device=device)
-    ms = timeit(lambda: verify_and_correct(props, q, p, cfg))
-    print(f"  verify_and_correct (gamma={args.gamma})    : {ms:7.2f}   <- CPU/GPU syncs")
-
-    # ---- what does a single decode step actually cost? ---------------------
-    # The end-to-end baseline runs far slower per forward than the microbenchmark
-    # above, so the gap is somewhere in the sampling tail, not the forward.
-    print("\n--- decode step breakdown (ms per token) ---")
-    cache = new_cache()
-    logits_live = forward_with_cache(target.model, cache, prompt_ids, 0)[-1]
-    base_len = cache_length(cache)
-    one = torch.tensor([100], dtype=torch.long, device=device)
-
-    def fwd_only():
-        if cache_length(cache) > base_len:
-            cache.crop(base_len - cache_length(cache))
-        forward_with_cache(target.model, cache, one, base_len)
-
-    def fwd_probs():
-        if cache_length(cache) > base_len:
-            cache.crop(base_len - cache_length(cache))
-        lg = forward_with_cache(target.model, cache, one, base_len)[-1]
-        logits_to_probs(align_vocab(lg, vocab), cfg)
-
-    def fwd_probs_sample():
-        if cache_length(cache) > base_len:
-            cache.crop(base_len - cache_length(cache))
-        lg = forward_with_cache(target.model, cache, one, base_len)[-1]
-        pr = logits_to_probs(align_vocab(lg, vocab), cfg)
-        torch.multinomial(pr, num_samples=1)
-
-    def fwd_full():
-        if cache_length(cache) > base_len:
-            cache.crop(base_len - cache_length(cache))
-        lg = forward_with_cache(target.model, cache, one, base_len)[-1]
-        pr = logits_to_probs(align_vocab(lg, vocab), cfg)
-        int(torch.multinomial(pr, num_samples=1).squeeze(-1))
-
-    print(f"  forward only                   : {timeit(fwd_only):7.2f}")
-    print(f"  + logits_to_probs              : {timeit(fwd_probs):7.2f}")
-    print(f"  + multinomial                  : {timeit(fwd_probs_sample):7.2f}")
-    print(f"  + int() host sync              : {timeit(fwd_full):7.2f}")
-
-    probs = logits_to_probs(align_vocab(logits_live, vocab), cfg)
-    print(f"  multinomial alone ({vocab})   : {timeit(lambda: torch.multinomial(probs, 1)):7.2f}")
-    print(f"  argmax alone      ({vocab})   : {timeit(lambda: probs.argmax()):7.2f}")
-
-    # ---- end-to-end, round robin -------------------------------------------
-    # Measured repeatedly and interleaved. A single pass through the pool cannot
-    # tell a genuinely faster draft apart from one that merely ran later, after
-    # GPU clocks and the caching allocator had settled.
-    print("\n--- end to end (3 reps, round robin) ---", flush=True)
-    decoders = {
-        name: SpeculativeDecoder(target, draft, gamma=args.gamma)
-        for name, draft in drafts.items()
-    }
-    for dec in decoders.values():
-        dec.generate(prompt_ids, max_new_tokens=8, cfg=cfg)
-    generate_baseline(target, prompt_ids, max_new_tokens=8, cfg=cfg)
-
-    baselines: list[float] = []
-    per_draft: dict[str, list[float]] = {name: [] for name in decoders}
-    reference: list[int] | None = None
-
-    for rep in range(3):
-        base = generate_baseline(
-            target, prompt_ids, max_new_tokens=args.max_new_tokens, cfg=cfg
+    pool = CachePool(max_length=args.max_cache_len)
+    verify_width = args.gamma + 1
+    eager_costs = eager_e2e = None
+    if not args.skip_eager:
+        eager_costs = forward_table("eager", target, drafts, pool, prompt_ids, verify_width)
+        eager_e2e = end_to_end(
+            "eager", target, drafts, pool, prompt_ids, cfg,
+            args.gamma, args.max_new_tokens, args.reps,
         )
-        baselines.append(base.tokens_per_second)
-        reference = reference or base.tokens
+
+    # --- compile every decode shape the run will use -------------------------
+    # Both sides get the same treatment: a compiled speculative run measured
+    # against an eager baseline would report a speedup that is the compiler's.
+    # Every model gets all three widths: 1 for baseline and draft steps, 2 for
+    # the draft step after a fully-accepted iteration, verify_width for
+    # verification. Capturing a width a model never uses only costs compile
+    # time; missing one it does use makes that step silently run eager.
+    print("\ncompiling decode steps ...", flush=True)
+    t0 = time.perf_counter()
+    shapes = {1, 2, verify_width}
+    for lm, role in roles(target, drafts):
+        compile_decode(lm.model, shapes)
+        warmup_decode(lm.model, lambda m=lm, r=role: pool.acquire(m.model, r), shapes, device)
+    print(f"compiled in {time.perf_counter() - t0:.0f}s", flush=True)
+
+    comp_costs = forward_table("compiled", target, drafts, pool, prompt_ids, verify_width)
+    if eager_costs:
+        print("\n  speedup from compiling, 1-token forward:")
+        for name in comp_costs:
+            print(f"    {name:24} {eager_costs[name][0] / comp_costs[name][0]:5.1f}x")
+
+    comp_e2e = end_to_end(
+        "compiled", target, drafts, pool, prompt_ids, cfg,
+        args.gamma, args.max_new_tokens, args.reps,
+    )
+
+    # --- does the cost model explain the end-to-end number? ------------------
+    print("\n--- predicted vs measured speedup (compiled) ---")
+    print(f"  {'draft':24} {'accept':>7} {'predicted':>10} {'measured':>9}")
+    for name in drafts:
+        measured_tps, accept_rate = comp_e2e[name]
+        pred = predict_speedup(comp_costs, target.name, name, args.gamma, accept_rate)
         print(
-            f"  rep{rep} baseline               : {base.tokens_per_second:6.1f} tok/s "
-            f"({base.elapsed_s * 1000 / base.n_target_forwards:5.1f} ms/forward)",
-            flush=True,
+            f"  {name:24} {accept_rate:7.3f} {pred:9.2f}x {measured_tps / comp_e2e['baseline']:8.2f}x"
         )
-        for name, dec in decoders.items():
-            r = dec.generate(prompt_ids, max_new_tokens=args.max_new_tokens, cfg=cfg)
-            s = r.extra["stats"]
-            per_draft[name].append(r.tokens_per_second)
-            match = "MATCH" if r.tokens == reference else "*** MISMATCH ***"
-            print(
-                f"  rep{rep} {name:22} {r.tokens_per_second:6.1f} tok/s "
-                f"({r.tokens_per_second / base.tokens_per_second:.2f}x)  "
-                f"accept={s.acceptance_rate:.3f}  iters={s.n_iterations}  {match}",
-                flush=True,
-            )
 
-    print("\n--- summary (best of 3, to discount warmup) ---")
-    best_base = max(baselines)
-    print(f"  baseline           : {best_base:6.1f} tok/s")
-    for name, vals in per_draft.items():
-        print(f"  {name:19}: {max(vals):6.1f} tok/s  ({max(vals) / best_base:.2f}x)")
+    print("\n--- summary (best of reps) ---")
+    for title, res in (("eager", eager_e2e), ("compiled", comp_e2e)):
+        if res is None:
+            continue
+        print(f"  {title:9} baseline           : {res['baseline']:7.1f} tok/s")
+        for name in drafts:
+            tps = res[name][0]
+            print(f"  {title:9} {name:19}: {tps:7.1f} tok/s  ({tps / res['baseline']:.2f}x)")
     return 0
 
 
