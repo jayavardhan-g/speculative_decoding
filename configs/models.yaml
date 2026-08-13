@@ -1,0 +1,32 @@
+# Model pool for adaptive speculative decoding.
+#
+# Hard requirement: every draft must share the target's tokenizer *exactly*.
+# The accept/reject test compares p_target(x) against q_draft(x) over a common
+# token id space; if the two models tokenise differently, that comparison is
+# meaningless and the distribution-preservation guarantee is void.
+# `tests/test_pool_compat.py` asserts the tokenizers are byte-identical.
+#
+# The Qwen2.5 family was chosen because it is the only readily available stack
+# offering both axes this project needs:
+#   * a size ladder (1.5B / 0.5B) -- the capability vs. latency tradeoff
+#   * a domain-specialised sibling (Coder) on the *same* tokenizer -- so
+#     acceptance rate genuinely varies by domain and adaptive switching has
+#     something real to exploit in Phase 3.
+
+target:
+  name: qwen2.5-7b
+  hf_id: Qwen/Qwen2.5-7B-Instruct
+  note: "Embedding width 152064 (padded); drafts pad to 151936. See sampling.align_vocab."
+
+drafts:
+  - name: qwen2.5-1.5b
+    hf_id: Qwen/Qwen2.5-1.5B-Instruct
+    note: "General-purpose large draft. Highest expected acceptance, highest draft cost."
+
+  - name: qwen2.5-0.5b
+    hf_id: Qwen/Qwen2.5-0.5B-Instruct
+    note: "General-purpose small draft. Cheaper proposals, lower acceptance."
+
+  - name: qwen2.5-coder-1.5b
+    hf_id: Qwen/Qwen2.5-Coder-1.5B-Instruct
+    note: "Code-specialised. Expected to win on HumanEval and lose on chat/summarisation."

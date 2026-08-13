@@ -1,0 +1,262 @@
+"""Fixed-draft speculative decoding.
+
+Implements the accept/reject scheme of Leviathan et al., "Fast Inference from
+Transformers via Speculative Decoding" (2023), equivalently Chen et al.,
+"Accelerating Large Language Model Decoding with Speculative Sampling" (2023).
+
+Why it preserves the output distribution
+----------------------------------------
+At one position let ``p`` be the target's next-token distribution and ``q`` the
+draft's.  Draw ``x ~ q`` and accept it with probability ``min(1, p(x)/q(x))``;
+on rejection emit a fresh draw from the residual ``(p - q)_+ / |(p - q)_+|``.
+The token finally emitted is then distributed exactly as ``p``:
+
+    P(emit x) = q(x) * min(1, p(x)/q(x))          # accepted
+              + P(reject) * (p(x) - q(x))_+ / Z   # resampled
+
+    q(x) * min(1, p(x)/q(x)) = min(q(x), p(x))
+    P(reject) = 1 - sum_y min(q(y), p(y)) = sum_y (p(y) - q(y))_+ = Z
+
+    => P(emit x) = min(p(x), q(x)) + (p(x) - q(x))_+ = p(x)   ∎
+
+The argument holds for *any* ``q``, which is why a bad draft costs speed but
+never correctness.  It chains across the k drafted positions because each
+position is only reached when every earlier one was accepted, and the target
+distribution at that position is conditioned on exactly the accepted prefix.
+
+The one thing that can silently break it is ``p`` not being the distribution
+the target would actually have sampled from -- a different temperature, a
+missing top-p warper, a truncated vocabulary.  That is why ``p`` and the
+baseline both come from :func:`specdec.sampling.logits_to_probs`.
+"""
+
+from __future__ import annotations
+
+import time
+from dataclasses import dataclass
+
+import torch
+
+from .baseline import GenerationResult
+from .cache_utils import cache_length, crop_cache, forward_with_cache, new_cache
+from .models import LoadedModel
+from .sampling import SamplingConfig, align_vocab, logits_to_probs, sample_from_probs
+
+
+@dataclass
+class SpecStats:
+    """Acceptance bookkeeping for one generate() call.
+
+    Phase 1 will aggregate these across requests; here they are per-call.
+    """
+
+    n_proposed: int = 0
+    n_accepted: int = 0
+    n_iterations: int = 0
+    accepted_per_iteration: list[int] = None  # type: ignore[assignment]
+
+    def __post_init__(self) -> None:
+        if self.accepted_per_iteration is None:
+            self.accepted_per_iteration = []
+
+    @property
+    def acceptance_rate(self) -> float:
+        """Fraction of drafted tokens the target accepted."""
+        return self.n_accepted / self.n_proposed if self.n_proposed else float("nan")
+
+    @property
+    def mean_accepted_per_iteration(self) -> float:
+        """Average tokens emitted per target forward pass, i.e. the speedup ceiling."""
+        if not self.n_iterations:
+            return float("nan")
+        return (self.n_accepted + self.n_iterations) / self.n_iterations
+
+
+def verify_and_correct(
+    draft_tokens: torch.Tensor,
+    q_probs: torch.Tensor,
+    p_probs: torch.Tensor,
+    cfg: SamplingConfig,
+    generator: torch.Generator | None = None,
+) -> tuple[int, torch.Tensor]:
+    """The accept/reject kernel. Pure function of the distributions -- no models.
+
+    Args:
+        draft_tokens: ``(k,)`` token ids proposed by the draft.
+        q_probs: ``(k, V)`` draft distribution at each drafted position.
+        p_probs: ``(k + 1, V)`` target distribution at each drafted position,
+            plus one extra row for the bonus token available when all ``k``
+            proposals are accepted.
+        cfg: sampling config; only ``is_greedy`` is consulted here.
+        generator: RNG for the acceptance coin flips and residual draws.
+
+    Returns:
+        ``(n_accepted, next_token)`` where ``n_accepted`` in ``[0, k]`` counts
+        leading proposals that survived, and ``next_token`` is the one extra
+        token emitted after them (a correction on rejection, or the bonus token
+        when everything was accepted). So this always emits
+        ``n_accepted + 1`` tokens.
+    """
+    k = int(draft_tokens.numel())
+    if q_probs.shape[0] != k or p_probs.shape[0] != k + 1:
+        raise ValueError(
+            f"shape mismatch: k={k}, q={tuple(q_probs.shape)}, p={tuple(p_probs.shape)}"
+        )
+
+    for i in range(k):
+        x = draft_tokens[i]
+        p_i, q_i = p_probs[i], q_probs[i]
+
+        if cfg.is_greedy:
+            # p is a point mass at argmax, so the general rule below degenerates
+            # to exact agreement: accept iff the draft guessed the target's
+            # argmax, else emit that argmax. Special-cased for clarity and to
+            # avoid burning entropy on a coin flip whose outcome is determined.
+            target_token = p_i.argmax()
+            if bool(x == target_token):
+                continue
+            return i, target_token
+
+        p_x, q_x = p_i[x], q_i[x]
+        ratio = torch.clamp(p_x / q_x, max=1.0)
+        r = torch.rand((), generator=generator, device=p_probs.device)
+        if bool(r < ratio):
+            continue
+
+        residual = torch.clamp(p_i - q_i, min=0.0)
+        total = residual.sum()
+        if bool(total <= 0):
+            # Unreachable in exact arithmetic: sum (p-q)_+ == 0 implies p == q,
+            # which would have accepted with probability 1. Only float noise can
+            # land here, and p is the right answer in that limit.
+            residual, total = p_i, p_i.sum()
+        return i, sample_from_probs(residual / total, generator)
+
+    # Every proposal accepted: the verification pass already gave us the target
+    # distribution one position further along, so we get a token for free.
+    return k, sample_from_probs(p_probs[k], generator)
+
+
+class SpeculativeDecoder:
+    """Speculative decoding with a single fixed draft model (Phase 0).
+
+    Batch size is fixed at 1. That is a deliberate Phase 0 simplification:
+    continuous batching interacts with per-request draft selection in ways that
+    are much easier to get right once the single-stream algorithm is proven
+    correct.
+    """
+
+    def __init__(
+        self,
+        target: LoadedModel,
+        draft: LoadedModel,
+        gamma: int = 4,
+        eos_token_ids: set[int] | None = None,
+    ) -> None:
+        if gamma < 1:
+            raise ValueError(f"gamma (draft depth) must be >= 1, got {gamma}")
+        self.target = target
+        self.draft = draft
+        self.gamma = gamma
+        self.eos_token_ids = eos_token_ids or set()
+        # Canonical token id space: the *narrowest* embedding in the pair. Any
+        # id the target emits is fed back into the draft on the next iteration,
+        # so the target must not be able to emit an id the draft has no
+        # embedding row for. See sampling.align_vocab.
+        self.vocab_size = min(target.vocab_size, draft.vocab_size)
+
+    @torch.inference_mode()
+    def generate(
+        self,
+        prompt_ids: torch.Tensor,
+        max_new_tokens: int,
+        cfg: SamplingConfig,
+        generator: torch.Generator | None = None,
+        gamma: int | None = None,
+    ) -> GenerationResult:
+        gamma = gamma if gamma is not None else self.gamma
+        device = prompt_ids.device
+        stats = SpecStats()
+
+        target_cache = new_cache()
+        draft_cache = new_cache()
+        cur_ids = prompt_ids.clone()
+        prompt_len = int(cur_ids.numel())
+        n_target_fwd = n_draft_fwd = 0
+        hit_eos = False
+
+        if device.type == "cuda":
+            torch.cuda.synchronize()
+        t0 = time.perf_counter()
+
+        while int(cur_ids.numel()) - prompt_len < max_new_tokens and not hit_eos:
+            seq_len = int(cur_ids.numel())
+
+            # --- 1. Draft phase: propose gamma tokens autoregressively. -------
+            draft_tokens: list[torch.Tensor] = []
+            q_rows: list[torch.Tensor] = []
+            pos = cache_length(draft_cache)
+            pending = cur_ids[pos:]
+            for _ in range(gamma):
+                logits = forward_with_cache(self.draft.model, draft_cache, pending, pos)[-1]
+                n_draft_fwd += 1
+                pos += int(pending.numel())
+                q = logits_to_probs(align_vocab(logits, self.vocab_size), cfg)
+                x = sample_from_probs(q, generator)
+                draft_tokens.append(x)
+                q_rows.append(q)
+                pending = x.view(1)
+
+            proposals = torch.stack(draft_tokens)
+            q_probs = torch.stack(q_rows)
+
+            # --- 2. Verify phase: one target pass over prefix + all proposals. -
+            t_len = cache_length(target_cache)
+            feed = torch.cat([cur_ids[t_len:], proposals])
+            logits = forward_with_cache(self.target.model, target_cache, feed, t_len)
+            n_target_fwd += 1
+            # Row j predicts the token after absolute position t_len + j. We need
+            # predictions for absolute positions seq_len-1 .. seq_len+gamma-1,
+            # giving the gamma proposal distributions plus the bonus row.
+            lo = seq_len - 1 - t_len
+            p_probs = logits_to_probs(
+                align_vocab(logits[lo : lo + gamma + 1], self.vocab_size), cfg
+            )
+
+            # --- 3. Accept / reject. ------------------------------------------
+            n_accepted, next_token = verify_and_correct(
+                proposals, q_probs, p_probs, cfg, generator
+            )
+            stats.n_proposed += gamma
+            stats.n_accepted += n_accepted
+            stats.n_iterations += 1
+            stats.accepted_per_iteration.append(n_accepted)
+
+            emitted = torch.cat([proposals[:n_accepted], next_token.view(1)])
+
+            # --- 4. Commit, and roll the caches back to what we kept. ----------
+            # K/V for rejected proposals were computed for tokens that are not
+            # part of the sequence; they must not leak into later attention.
+            cur_ids = torch.cat([cur_ids, emitted])
+            keep = seq_len + n_accepted
+            crop_cache(target_cache, keep)
+            crop_cache(draft_cache, keep)
+
+            for offset, tok in enumerate(emitted.tolist()):
+                if tok in self.eos_token_ids:
+                    cur_ids = cur_ids[: seq_len + offset + 1]
+                    hit_eos = True
+                    break
+
+        if device.type == "cuda":
+            torch.cuda.synchronize()
+        elapsed = time.perf_counter() - t0
+
+        out = cur_ids[prompt_len : prompt_len + max_new_tokens].tolist()
+        return GenerationResult(
+            tokens=out,
+            n_target_forwards=n_target_fwd,
+            n_draft_forwards=n_draft_fwd,
+            elapsed_s=elapsed,
+            extra={"stats": stats, "gamma": gamma, "draft": self.draft.name},
+        )

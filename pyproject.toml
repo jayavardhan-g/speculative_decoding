@@ -1,0 +1,33 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "specdec"
+version = "0.1.0"
+description = "Adaptive speculative decoding with a runtime-selected draft model pool"
+requires-python = ">=3.11"
+dependencies = [
+    "torch>=2.4",
+    "transformers>=4.44",
+    "accelerate",
+    "pyyaml",
+    "scipy",
+]
+
+[project.optional-dependencies]
+dev = ["pytest", "pytest-timeout"]
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+markers = [
+    "gpu: requires a GPU and the real model weights (slow)",
+    "hub: needs tokenizer files from the HuggingFace cache or hub",
+    "slow: long-running statistical test",
+]
+
+[tool.ruff]
+line-length = 100

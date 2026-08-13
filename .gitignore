@@ -1,0 +1,46 @@
+# --- Claude-only working files (never commit) ---
+CLAUDE.md
+.claude/
+NOTES.md
+SCRATCH.md
+TODO.local.md
+scratch/
+
+# --- Python ---
+__pycache__/
+*.py[cod]
+*$py.class
+*.so
+.Python
+build/
+dist/
+*.egg-info/
+.eggs/
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+.ipynb_checkpoints/
+
+# --- Environments ---
+.venv/
+venv/
+.env
+
+# --- Model weights / caches / data (large, never in git) ---
+*.safetensors
+*.bin
+*.pt
+*.pth
+models/
+checkpoints/
+.hf_cache/
+
+# --- Run outputs ---
+results/
+runs/
+logs/
+*.log
+wandb/
+
+# --- OS ---
+.DS_Store
