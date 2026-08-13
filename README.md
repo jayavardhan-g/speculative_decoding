@@ -72,6 +72,55 @@ nothing. It remains exact against the baseline because the canonical width is a
 property of the engine and the baseline applies the identical projection
 (`generate_baseline(..., vocab_size=decoder.vocab_size)`).
 
+## Making it actually faster
+
+Phase 0 ended correct and **0.88x** — slower than just running the target. The
+algorithm was fine: acceptance sat at 0.84–0.92 and target forwards dropped
+4.3x. The cost model around it was wrong.
+
+Measured forward-pass cost at batch size 1, divided by layer count:
+
+| model | layers | eager ms | **eager ms/layer** | compiled ms | **compiled ms/layer** |
+|---|---|---|---|---|---|
+| Qwen2.5-14B (target) | 48 | 39.02 | 0.813 | 10.73 | 0.224 |
+| Qwen2.5-1.5B | 28 | 22.61 | 0.808 | 2.74 | 0.098 |
+| Qwen2.5-0.5B | 24 | 19.68 | 0.820 | 1.69 | 0.070 |
+| Qwen2.5-Coder-1.5B | 28 | 22.53 | 0.805 | 2.74 | 0.098 |
+
+Read the eager `ms/layer` column: **0.813, 0.808, 0.820, 0.805**. Flat, across
+models spanning 28x in parameter count. Latency was `n_layers × a constant`
+and did not notice model *size* at all, because the GPU was idle between kernel
+launches and the wall clock was Python dispatch. A 0.5B draft cost as much per
+call as the 7B target it was supposed to be cheaply approximating, and
+speculation cannot win when `draft_cost ≈ target_cost`.
+
+Compiling the decode step with `torch.compile(mode="reduce-overhead")` replays
+it as a single CUDA graph, collapsing hundreds of launches into one. The
+compiled `ms/layer` column varies with model size — which is what it should
+have done all along — and the target/draft ratio is finally real. Two
+structural changes were needed to make the capture legal, and they are why
+`cache_utils` looks the way it does:
+
+- **Static K/V addresses.** A graph is bound to the tensors it recorded
+  against, so the cache is a preallocated `StaticCache` reused across calls,
+  not a `DynamicCache` that reallocates every step. Rollback then becomes a
+  counter reset with *no data movement*: rejected K/V is left in place, which
+  is sound because the next forward overwrites it and causal masking hides
+  whatever is beyond. That argument is load-bearing, so
+  `test_static_cache.py` checks it by poisoning the cache with out-of-range
+  values and requiring bit-identical results.
+- **Static shapes.** One graph per input width, so the decode loop is arranged
+  to use a small fixed set: `γ+1` for verification (prefill is split out of the
+  first verify to guarantee this), 1 for draft steps and the baseline, and 2
+  for the draft step that catches up after a fully-accepted iteration. Prefill
+  is whatever the prompt is, so it stays eager. `decode_shapes` declares the
+  set and a test checks the loop actually uses it — a width used but not
+  captured silently runs eager, and the speedup just fails to appear.
+
+The draft/target depth ratio matters too, which is why the default target moved
+from the 7B to the **14B**: 48 layers against the 0.5B's 24, where the 7B had
+28 against 28.
+
 ### What exactness costs in bf16
 
 There is one more way to break the guarantee that is worth spelling out,
@@ -152,12 +201,13 @@ invert the conclusion entirely.
 ```
 src/specdec/
   sampling.py      canonical logits -> probs; shared by every path
-  cache_utils.py   positioned forward passes and KV rollback
+  cache_utils.py   positioned forwards, KV rollback, one cache per model
+  compile_utils.py capturing the fixed-shape decode step as a CUDA graph
   baseline.py      target-only decoding — the correctness reference
   speculative.py   the accept/reject kernel and the fixed-draft engine
   models.py        pool registry and loading
 configs/models.yaml   the model pool
-scripts/              weight download, side-by-side demo
+scripts/              weight download, side-by-side demo, overhead profiler
 tests/                see "Tests" below
 ```
 
@@ -192,8 +242,10 @@ real to exploit.
 | `test_verify_kernel.py` | the accept/reject rule emits `p`, on synthetic distributions, at 60k samples |
 | `test_engine_correctness.py` | the engine around it: cache indexing, rollback, vocab alignment, iteration chaining |
 | `test_sampling.py` | the shared warper path |
+| `test_static_cache.py` | the preallocated backend is indistinguishable from the growable one, including rollback |
 | `test_pool_compat.py` | every draft shares the target's tokenizer |
-| `test_real_models.py` | the same guarantees on real Qwen2.5 weights in bf16 (`-m gpu`) |
+| `test_real_models.py` | the eager guarantees on real Qwen2.5 weights in bf16 (`-m gpu`) |
+| `test_compiled_correctness.py` | what survives CUDA-graph capture, and what doesn't (`-m gpu`) |
 
 The statistical tests run against tiny randomly-initialised models rather than
 the real pool. That is deliberate: distribution equality needs tens of thousands

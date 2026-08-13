@@ -25,7 +25,7 @@ the eager guarantees there are still measured eagerly.
 from __future__ import annotations
 
 import pytest
-from conftest import assert_matches_or_diverges_at_a_tie
+from conftest import assert_matches_or_diverges_within_noise, measure_width_sensitivity
 
 from specdec.baseline import generate_baseline
 from specdec.cache_utils import CachePool
@@ -66,6 +66,17 @@ def compiled_pool(real_target, real_drafts, real_device):
         uncompile(lm.model)
 
 
+@pytest.fixture(scope="module")
+def compiled_envelope(compiled_pool, real_target, real_prompts) -> float:
+    """Batch-width noise floor with the step compiled, measured once.
+
+    Expected to be no smaller than the eager one: inductor emits a
+    shape-specialised kernel per width, so this is eager's reordering plus
+    whatever the compiler chose differently for each shape.
+    """
+    return measure_width_sensitivity(real_target.model, real_prompts["code"], compiled_pool)
+
+
 def test_models_are_actually_compiled(compiled_pool, real_target, real_drafts):
     """Guards against the whole file silently testing the eager path."""
     assert is_compiled(real_target.model)
@@ -95,7 +106,7 @@ def test_self_drafting_measures_shape_agreement(
 
 @pytest.mark.parametrize("gamma", [1, GAMMA])
 def test_compiled_speculative_matches_compiled_baseline(
-    compiled_pool, real_target, real_drafts, real_prompts, tokenizer, gamma
+    compiled_pool, compiled_envelope, real_target, real_drafts, real_prompts, tokenizer, gamma
 ):
     """The Phase 0 guarantee, restated for what the compiled engine can promise.
 
@@ -131,17 +142,18 @@ def test_compiled_speculative_matches_compiled_baseline(
                 real_target, draft, gamma=gamma, eos_token_ids=eos, caches=compiled_pool
             )
             result = decoder.generate(prompt_ids, max_new_tokens=MAX_NEW, cfg=cfg)
-            margin = assert_matches_or_diverges_at_a_tie(
+            margin = assert_matches_or_diverges_within_noise(
                 real_target, prompt_ids, result.tokens, reference.tokens,
-                canonical, compiled_pool, tokenizer,
+                canonical, compiled_pool, tokenizer, compiled_envelope,
                 context=f"{name} @ gamma={gamma} on {domain!r}",
             )
             if margin is not None:
                 margins.append((domain, name, margin))
 
     print(
-        f"\ngamma={gamma}: {len(margins)} of {len(real_prompts) * len(real_drafts)} runs "
-        f"diverged, all at ties" + (f" (margins {[round(m, 5) for _, _, m in margins]})" if margins else "")
+        f"\ngamma={gamma}: {len(margins)} of {len(real_prompts) * len(real_drafts)} runs diverged, "
+        f"all within the {compiled_envelope:.5f} batch-width noise floor"
+        + (f" (margins {[round(m, 5) for _, _, m in margins]})" if margins else "")
     )
 
 
