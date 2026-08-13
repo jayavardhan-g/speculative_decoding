@@ -14,15 +14,16 @@ runtime decision rather than a deployment-time one.
 
 ## Status
 
-**Phase 0 — fixed-draft baseline.** Correct single-draft speculative decoding,
-plus the target-only reference it is verified against. Adaptive switching is
-Phase 2.
+**Fixed-draft baseline, correct and faster than the target.** Single-draft
+speculative decoding, the target-only reference it is verified against, and the
+static-cache plus CUDA-graph machinery that makes a draft call genuinely
+cheaper than a target call. Adaptive switching is next.
 
-Phase 0 finished correct but *slower than the baseline*, for a reason that had
-nothing to do with the algorithm — see [Making it actually
-faster](#making-it-actually-faster). Fixing that came first, because a
+Phase 0 finished correct but *slower than the baseline* — 0.88x — for a reason
+that had nothing to do with the algorithm, so fixing that came first: a
 controller that switches between drafts is pointless while there is no speedup
-for it to be adaptive about.
+for it to be adaptive about. See [Making it actually
+faster](#making-it-actually-faster).
 
 ## The correctness property
 
@@ -42,8 +43,9 @@ P(emit x) = q(x)·min(1, p(x)/q(x))  +  P(reject)·(p(x) - q(x))₊ / Z
 since `Z = Σ_y (p(y) - q(y))₊ = 1 - Σ_y min(p(y), q(y)) = P(reject)`.
 
 The result holds for *any* `q`, which is why a poor draft costs throughput but
-never correctness. Two things can still break it in practice, and both are
-guarded in code:
+never correctness. Three things can still break it in practice. Two are under
+the engine's control and are guarded in code; the third is arithmetic and is
+[measured instead](#what-exactness-costs-in-bf16).
 
 - **`p` not being the distribution the baseline would have sampled from.** A
   mismatched temperature, a missing top-p warper, or a different vocabulary
@@ -57,9 +59,9 @@ guarded in code:
 ### The canonical vocabulary
 
 Pool members have different embedding widths even with byte-identical
-tokenizers — Qwen2.5-7B pads to 152064, the drafts to 151936, against a real
-tokenizer of ~151665 tokens. The surplus rows decode to no token but still
-carry finite logits, hence nonzero probability.
+tokenizers — the 14B and 7B targets pad to 152064, the drafts to 151936,
+against a real tokenizer of ~151665 tokens. The surplus rows decode to no token
+but still carry finite logits, hence nonzero probability.
 
 The engine projects every model onto the pool's **narrowest** width. Narrowing
 rather than widening is forced: whatever the target emits gets fed back into
@@ -123,38 +125,54 @@ from the 7B to the **14B**: 48 layers against the 0.5B's 24, where the 7B had
 
 ### What exactness costs in bf16
 
-There is one more way to break the guarantee that is worth spelling out,
-because it is invisible until it isn't.
+Greedy speculative output should equal greedy target-only output token for
+token. On the 7B it did, 27 comparisons out of 27. On the 14B it does not, and
+the reason is worth stating precisely because it is *not* a flaw in the engine.
 
-At 14B in bf16 the logits contain **exact ties** — two different token ids
-landing on the identical value, with `argmax` picking whichever id is lower.
-bf16 carries about three decimal digits of mantissa, so this is common rather
-than exotic. A rejection traced during development, from a model drafting for
-*itself* and therefore obliged to accept everything:
+The baseline reads the target's distribution from a **width-1** forward. The
+engine reads it from row `j` of a **width-`γ+1`** verification pass. Same query,
+same keys, identical arithmetic on paper — only the batch dimension of the
+GEMMs differs, which changes tiling and accumulation order. Measured
+(`measure_width_sensitivity` in `tests/conftest.py`):
+
+| target | logit shift from batch width alone |
+|---|---|
+| Qwen2.5-0.5B | **0.0** — bit-identical |
+| Qwen2.5-14B | **0.25** — about two bf16 ulps |
+
+Two ulps is small, but greedy decoding has no tolerance at all: bf16 logits sit
+on a coarse grid (the smallest nonzero top-1/top-2 margin observed was 0.125,
+and 1 position in 41 was an exact tie), so wherever the model's own preference
+is that narrow, either token is a legitimate `argmax` — and one flip redirects
+every token after it.
+
+This is a property of running one model at two batch widths, which every
+batching server does. It is not caused by speculation and no amount of engine
+care removes it.
+
+So the test suite does not assert bit-equality, and it does not retreat to
+"mostly agrees" either — that would hide real bugs. It **derives** the
+tolerance: measure the batch-width noise floor for whichever target is loaded,
+then require any divergence to occur at a position whose top-1/top-2 margin
+falls *inside* that floor. Diverging where the model had a decisive preference
+still fails, which is exactly where a misindexed verification or a stale cache
+would land — those are wrong by whole units, not fractions of an ulp.
+
+What that produced on the current pool:
 
 ```
-target top1-top2 gap = 0.00000
-p at the two contested ids: 19.25000 / 19.25000    <- tie
-q at the two contested ids: 19.12500 / 19.00000    <- broken the other way
+eager    : batch-width sensitivity 0.250, all divergences within it
+compiled : noise floor 0.281  (shape-specialised kernels, so slightly higher)
+           gamma=1: 0 of 9 runs diverged
+           gamma=4: 3 of 9 diverged, margins [0.25, 0.25, 0.25]
 ```
 
-Greedy decoding is therefore exquisitely sensitive. Perturb one logit by a
-single ulp — a different kernel, a different batch width, a different
-vocabulary truncation — and the token flips, which redirects everything after
-it. So the guarantee the engine needs is not "close enough", it is:
+Every divergence sat exactly on the floor, and none above it.
 
-> the target's width-1 forward must equal row `j` of its width-`γ+1`
-> verification pass, **bit for bit**
-
-because the baseline reads its distribution from the former and the engine from
-the latter. `tests/test_real_models.py` checks that property directly rather
-than inferring it from generated text, which can only tell you that something
-diverged, never which side moved.
-
-None of this threatens the *sampled* path, where the accept/reject rule is
-exact for any `q` and a disagreeing draft costs a target pass rather than
-correctness. It is specifically greedy decoding, where `p` collapses to a point
-mass, that turns a one-ulp difference into a different sentence.
+None of this threatens the *sampled* path. There the accept/reject rule is
+exact for any `q`, and `p` is whatever distribution the target computed — the
+algorithm adds no error of its own. It is specifically greedy decoding, where
+`p` collapses to a point mass, that turns two ulps into a different sentence.
 
 ## Performance: where things actually stand
 
@@ -257,5 +275,13 @@ Greedy decoding gives a second, sharper check — with `p` a point mass the whol
 scheme collapses to "accept iff the draft guessed the argmax", so speculative
 output must equal target-only output *token for token*. That catches cache and
 indexing bugs immediately, which the statistical tests would only see as drift.
+On the tiny models and on the 0.5B that equality is exact; on the 14B it holds
+up to the measured batch-width noise floor, for the reason above.
+
+The `-m gpu` suite has one more probe worth knowing about: **the target
+drafting for itself**. Under greedy decoding every proposal is then that
+model's own argmax, so the acceptance rate is precisely the rate at which the
+width-1 and width-`γ+1` paths agree — the numerical gap isolated from how good
+any draft happens to be.
 
 See `SETUP.md` for environment and how to run.
