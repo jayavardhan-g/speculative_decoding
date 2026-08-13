@@ -224,6 +224,30 @@ def test_compile_requires_a_static_pool(tiny_target, tiny_draft):
         decoder.compile()
 
 
+def test_uncaptured_gamma_is_refused_rather_than_run_slowly(
+    tiny_target, tiny_draft, tiny_prompt, static_pool, monkeypatch
+):
+    """A per-call gamma the target was not captured for must not fail quietly.
+
+    It would still be *correct* -- the step just falls back to eager -- which
+    is precisely the problem: the run gets several times slower with nothing
+    to show why. Phase 2 varies draft depth, so this has to be loud.
+    """
+    decoder = SpeculativeDecoder(tiny_target, tiny_draft, gamma=4, caches=static_pool)
+    # Stand in for a capture: declare the shapes, and point the "compiled"
+    # callable at the eager forward. What is under test is the dispatch, not
+    # inductor.
+    monkeypatch.setattr(tiny_target.model, "_specdec_decode_shapes", frozenset({1, 5}), False)
+    monkeypatch.setattr(
+        tiny_target.model, "_specdec_compiled_forward", tiny_target.model.forward, False
+    )
+    cfg = SamplingConfig(temperature=0.0)
+
+    decoder.generate(tiny_prompt, max_new_tokens=8, cfg=cfg)  # gamma=4 -> width 5, captured
+    with pytest.raises(ValueError, match=r"gamma=7 needs 8"):
+        decoder.generate(tiny_prompt, max_new_tokens=8, cfg=cfg, gamma=7)
+
+
 def test_declared_decode_shapes_are_the_ones_actually_used(
     tiny_target, tiny_draft, tiny_prompt, static_pool, monkeypatch
 ):

@@ -237,6 +237,17 @@ class SpeculativeDecoder:
         gamma: int | None = None,
     ) -> GenerationResult:
         gamma = gamma if gamma is not None else self.gamma
+        # A per-call gamma changes the verification width. If the target was
+        # captured for a different width the step silently falls back to eager
+        # and the run is several times slower for no visible reason -- so say
+        # so instead. Phase 2 varies draft depth, and will need every depth it
+        # intends to use captured up front.
+        captured = getattr(self.target.model, "_specdec_decode_shapes", None)
+        if captured is not None and gamma + 1 not in captured:
+            raise ValueError(
+                f"target was compiled for widths {sorted(captured)} but gamma={gamma} needs "
+                f"{gamma + 1}; capture it with compile_decode(target.model, shapes) first"
+            )
         device = prompt_ids.device
         stats = SpecStats()
 

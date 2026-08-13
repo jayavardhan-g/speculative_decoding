@@ -1,0 +1,168 @@
+"""Does compiling the decode step change what the engine produces?
+
+Capturing the step as a CUDA graph is a pure performance change in principle:
+the same model, the same accept/reject rule, the same canonical vocabulary.
+In practice inductor generates a *shape-specialised* kernel for each input
+width, and in bf16 two kernels computing the same quantity in different
+reduction orders do not agree bit for bit. The engine leans on exactly that
+agreement: proposals are drafted through a width-1 graph and verified through a
+width-``gamma+1`` graph.
+
+So these tests measure the gap rather than assume it away. The sharpest probe
+is a model drafting for *itself*: under greedy decoding every proposal is that
+model's own argmax, so the acceptance rate is precisely the rate at which the
+two graph widths agree. Anything below 1.0 is shape-specialisation showing up,
+and the engine is still correct -- it just spent a target pass discovering that
+its own proposal was fine.
+
+Run with:  pytest -m gpu
+
+Shares the expensively loaded pool with ``test_real_models.py`` via the
+session-scoped fixtures in conftest, and hands the models back uncompiled so
+the eager guarantees there are still measured eagerly.
+"""
+
+from __future__ import annotations
+
+import pytest
+import torch
+
+from specdec.baseline import generate_baseline
+from specdec.cache_utils import CachePool
+from specdec.compile_utils import compile_decode, is_compiled, uncompile, warmup_decode
+from specdec.sampling import SamplingConfig
+from specdec.speculative import SpeculativeDecoder
+
+pytestmark = [pytest.mark.gpu, pytest.mark.slow]
+
+GAMMA = 4
+MAX_CACHE_LEN = 1024
+MAX_NEW = 48
+
+# Floor for how often the width-1 and width-(gamma+1) compiled kernels must
+# pick the same argmax, measured by having the target draft for itself. Set
+# from measurement, not from hope: see the module docstring. A collapse well
+# below this means the two graphs have genuinely diverged, which would make
+# every acceptance statistic in later phases meaningless.
+SHAPE_AGREEMENT_FLOOR = 0.95
+
+
+@pytest.fixture(scope="module")
+def compiled_pool(real_target, real_drafts, real_device):
+    """Compile every model's decode steps, then undo it on teardown."""
+    pool = CachePool(max_length=MAX_CACHE_LEN)
+    shapes = {1, 2, GAMMA + 1}
+    models = [(real_target, "target")] + [(d, "draft") for d in real_drafts.values()]
+    for lm, role in models:
+        compile_decode(lm.model, shapes)
+        warmup_decode(lm.model, lambda m=lm, r=role: pool.acquire(m.model, r), shapes, real_device)
+        # The self-drafting probe needs the target under both roles.
+        if role == "target":
+            warmup_decode(
+                lm.model, lambda m=lm: pool.acquire(m.model, "draft"), shapes, real_device
+            )
+    yield pool
+    for lm, _ in models:
+        uncompile(lm.model)
+
+
+def test_models_are_actually_compiled(compiled_pool, real_target, real_drafts):
+    """Guards against the whole file silently testing the eager path."""
+    assert is_compiled(real_target.model)
+    assert all(is_compiled(d.model) for d in real_drafts.values())
+
+
+def test_self_drafting_measures_shape_agreement(
+    compiled_pool, real_target, real_prompts, real_device
+):
+    """The target drafting for itself: acceptance == kernel-width agreement.
+
+    Under greedy decoding a model proposing for itself can only be rejected
+    when the width-1 graph and the width-(gamma+1) graph disagree about the
+    argmax, so this number is the shape-specialisation gap, isolated.
+    """
+    cfg = SamplingConfig(temperature=0.0)
+    decoder = SpeculativeDecoder(real_target, real_target, gamma=GAMMA, caches=compiled_pool)
+
+    for domain, prompt_ids in real_prompts.items():
+        stats = decoder.generate(prompt_ids, max_new_tokens=MAX_NEW, cfg=cfg).extra["stats"]
+        assert stats.acceptance_rate >= SHAPE_AGREEMENT_FLOOR, (
+            f"{domain}: the compiled width-1 and width-{GAMMA + 1} kernels agreed on only "
+            f"{stats.acceptance_rate:.3f} of positions. Below the floor this stops being "
+            "bf16 noise and starts being a real divergence between the two graphs."
+        )
+
+
+@pytest.mark.parametrize("gamma", [1, GAMMA])
+def test_compiled_speculative_matches_compiled_baseline(
+    compiled_pool, real_target, real_drafts, real_prompts, tokenizer, gamma
+):
+    """The Phase 0 guarantee, restated for the compiled engine.
+
+    Both sides run through the same compiled target, so any divergence here is
+    the width-1 versus width-(gamma+1) gap propagating: one flipped argmax in
+    greedy decoding sends the rest of the sequence somewhere else entirely.
+    """
+    cfg = SamplingConfig(temperature=0.0)
+    eos = {tokenizer.eos_token_id}
+
+    for domain, prompt_ids in real_prompts.items():
+        reference = generate_baseline(
+            real_target,
+            prompt_ids,
+            max_new_tokens=MAX_NEW,
+            cfg=cfg,
+            eos_token_ids=eos,
+            cache=compiled_pool.acquire(real_target.model, "target"),
+        )
+        for name, draft in real_drafts.items():
+            decoder = SpeculativeDecoder(
+                real_target, draft, gamma=gamma, eos_token_ids=eos, caches=compiled_pool
+            )
+            result = decoder.generate(prompt_ids, max_new_tokens=MAX_NEW, cfg=cfg)
+            assert result.tokens == reference.tokens, (
+                f"{name} @ gamma={gamma} on {domain!r} diverged from the compiled "
+                f"target-only baseline:\n"
+                f"  speculative: {tokenizer.decode(result.tokens)!r}\n"
+                f"  target-only: {tokenizer.decode(reference.tokens)!r}"
+            )
+
+
+def test_acceptance_survives_compilation(compiled_pool, real_target, real_drafts, real_prompts):
+    """Acceptance rates must stay plausible once the step is captured.
+
+    Phases 1 and 2 read these statistics to decide which draft to run, so they
+    have to mean the same thing compiled as they did eager. The eager floor
+    lives in ``test_real_models.py``; this is its compiled twin, and a drop
+    below it would point at the captured graphs having desynchronised from the
+    cache rather than at the draft being poor.
+    """
+    cfg = SamplingConfig(temperature=0.0)
+    for domain, prompt_ids in real_prompts.items():
+        for name, draft in real_drafts.items():
+            decoder = SpeculativeDecoder(
+                real_target, draft, gamma=GAMMA, caches=compiled_pool
+            )
+            rate = decoder.generate(
+                prompt_ids, max_new_tokens=MAX_NEW, cfg=cfg
+            ).extra["stats"].acceptance_rate
+            assert rate > 0.25, (
+                f"{name} on {domain!r}: acceptance {rate:.3f} under compilation is "
+                "implausibly low for a same-family draft"
+            )
+
+
+def test_repeated_generation_is_stable(compiled_pool, real_target, real_drafts, real_prompts):
+    """The same prompt twice through captured graphs must give the same output.
+
+    Graph replay reuses one set of buffers, so a cache that was not properly
+    reset, or an output read after the next replay overwrote it, would show up
+    as the second run differing from the first -- and only the second.
+    """
+    cfg = SamplingConfig(temperature=0.0)
+    prompt_ids = next(iter(real_prompts.values()))
+    draft = next(iter(real_drafts.values()))
+    decoder = SpeculativeDecoder(real_target, draft, gamma=GAMMA, caches=compiled_pool)
+
+    runs = [decoder.generate(prompt_ids, max_new_tokens=MAX_NEW, cfg=cfg).tokens for _ in range(3)]
+    assert runs[0] == runs[1] == runs[2]

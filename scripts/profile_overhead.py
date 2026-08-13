@@ -88,6 +88,49 @@ def forward_table(title: str, target, drafts, pool, prompt_ids, verify_width: in
     return costs
 
 
+def iteration_breakdown(target, draft, pool, prompt_ids, cfg, gamma, costs) -> None:
+    """Everything one speculative iteration does, itemised.
+
+    Before compilation the forwards were ~18ms each and nothing else was worth
+    measuring. Afterwards a forward can be under 2ms, and per-iteration Python
+    work that used to round to zero -- building probability rows over a 152k
+    vocabulary, host syncs inside the accept/reject loop, one counter write per
+    layer to roll the caches back -- is suddenly a real share of the budget.
+    """
+    device = prompt_ids.device
+    vocab = min(target.vocab_size, draft.vocab_size)
+    print(f"\n--- one iteration, itemised (gamma={gamma}) ---")
+
+    forwards = gamma * costs[draft.name][0] + costs[target.name][1]
+    print(f"  {gamma} draft forwards + 1 verify      : {forwards:7.3f} ms")
+
+    logits = torch.randn(gamma + 1, target.vocab_size, device=device, dtype=torch.bfloat16)
+    ms = timeit(lambda: logits_to_probs(align_vocab(logits, vocab), cfg))
+    print(f"  logits_to_probs ({gamma + 1}x{vocab})    : {ms:7.3f} ms")
+
+    p = torch.rand(gamma + 1, vocab, device=device)
+    p /= p.sum(-1, keepdim=True)
+    q = torch.rand(gamma, vocab, device=device)
+    q /= q.sum(-1, keepdim=True)
+    props = torch.randint(0, vocab, (gamma,), device=device)
+    ms = timeit(lambda: verify_and_correct(props, q, p, cfg))
+    print(f"  verify_and_correct                : {ms:7.3f} ms   <- host syncs")
+
+    # Rollback writes one counter per layer, so its cost scales with depth.
+    for lm, role in ((target, "target"), (draft, "draft")):
+        cache = pool.acquire(lm.model, role)
+        forward_with_cache(lm.model, cache, prompt_ids, 0)
+        base = cache_length(cache)
+        forward_with_cache(lm.model, cache, prompt_ids[:2], base)
+
+        def rollback(cache=cache, base=base):
+            cache.length = base + 2  # pretend we advanced, then undo it
+            crop_cache(cache, base)
+
+        ms = timeit(rollback)
+        print(f"  crop_cache, {lm.name:20} : {ms:7.3f} ms   ({lm.n_layers} layers)")
+
+
 def predict_speedup(costs, target_name, draft_name, gamma, accept_rate) -> float:
     """What the component timings say the end-to-end speedup should be.
 
@@ -215,6 +258,10 @@ def main() -> int:
         print("\n  speedup from compiling, 1-token forward:")
         for name in comp_costs:
             print(f"    {name:24} {eager_costs[name][0] / comp_costs[name][0]:5.1f}x")
+
+    iteration_breakdown(
+        target, next(iter(drafts.values())), pool, prompt_ids, cfg, args.gamma, comp_costs
+    )
 
     comp_e2e = end_to_end(
         "compiled", target, drafts, pool, prompt_ids, cfg,

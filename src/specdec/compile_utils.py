@@ -95,6 +95,18 @@ def is_compiled(model: torch.nn.Module) -> bool:
     return getattr(model, "_specdec_decode_shapes", None) is not None
 
 
+def uncompile(model: torch.nn.Module) -> None:
+    """Detach the compiled step, returning ``model`` to plain eager execution.
+
+    Mostly for tests: compilation mutates the model in place, and a suite that
+    shares one expensively-loaded pool between compiled and eager cases needs a
+    way to hand it back unchanged.
+    """
+    for attr in ("_specdec_compiled_forward", "_specdec_decode_shapes", "_specdec_compile_mode"):
+        if hasattr(model, attr):
+            delattr(model, attr)
+
+
 def warmup_decode(
     model: torch.nn.Module,
     cache_factory,
@@ -115,14 +127,13 @@ def warmup_decode(
     """
     from .cache_utils import forward_with_cache, reset_cache
 
-    vocab_hint = model.config.get_text_config().vocab_size
+    vocab = model.config.get_text_config().vocab_size
     for n in sorted(frozenset(int(s) for s in shapes)):
+        # Three passes per shape: the first compiles, and cudagraph trees needs
+        # a couple more before it is replaying rather than still recording.
         for _ in range(3):
-            cache = cache_factory()
+            cache = cache_factory()  # acquiring from a pool already resets it
+            forward_with_cache(model, cache, torch.randint(0, vocab, (prefix_len,), device=device), 0)
+            forward_with_cache(model, cache, torch.randint(0, vocab, (n,), device=device), prefix_len)
             reset_cache(cache)
-            prefix = torch.randint(0, vocab_hint, (prefix_len,), device=device)
-            forward_with_cache(model, cache, prefix, 0)
-            step = torch.randint(0, vocab_hint, (n,), device=device)
-            forward_with_cache(model, cache, step, prefix_len)
-        reset_cache(cache)
     torch.cuda.synchronize()

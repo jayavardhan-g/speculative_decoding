@@ -10,77 +10,44 @@ Run with:  pytest -m gpu
 
 from __future__ import annotations
 
-import os
-
 import pytest
-import torch
+
+from conftest import REAL_PROMPTS
 
 from specdec.baseline import generate_baseline
-from specdec.models import load_model, load_registry, load_tokenizer
+from specdec.compile_utils import is_compiled
 from specdec.sampling import SamplingConfig
 from specdec.speculative import SpeculativeDecoder
 
 pytestmark = [pytest.mark.gpu, pytest.mark.slow]
 
-PROMPTS = {
-    "code": "Write a Python function that returns the n-th Fibonacci number.",
-    "chat": "What are three good reasons to learn to cook at home?",
-    "summarisation": (
-        "Summarise in two sentences: The city council voted on Tuesday to expand "
-        "the bike lane network by forty kilometres over the next three years, "
-        "citing rising cyclist injury rates and pressure from commuter groups."
-    ),
-}
+
+@pytest.fixture(autouse=True)
+def _require_eager(real_target, real_drafts):
+    """These are the *eager* guarantees, so make sure that is what runs.
+
+    ``test_compiled_correctness.py`` shares this pool and compiles the models
+    in place. It undoes that on teardown, but a leak would silently turn this
+    file into a second copy of the compiled suite.
+    """
+    for lm in [real_target, *real_drafts.values()]:
+        assert not is_compiled(lm.model), f"{lm.name} arrived here still compiled"
 
 
-def _device() -> torch.device:
-    if not torch.cuda.is_available():
-        pytest.skip("no CUDA device available")
-    return torch.device("cuda")
-
-
-@pytest.fixture(scope="module")
-def tokenizer():
-    return load_tokenizer()
-
-
-@pytest.fixture(scope="module")
-def target(_pool_device):
-    return load_model("target", device=_pool_device)
-
-
-@pytest.fixture(scope="module")
-def _pool_device():
-    return _device()
-
-
-@pytest.fixture(scope="module")
-def drafts(_pool_device):
-    specs = [s for s in load_registry().values() if s.role == "draft"]
-    return {s.name: load_model(s.name, device=_pool_device) for s in specs}
-
-
-def _encode(tokenizer, prompt: str, device) -> torch.Tensor:
-    text = tokenizer.apply_chat_template(
-        [{"role": "user", "content": prompt}], tokenize=False, add_generation_prompt=True
-    )
-    return tokenizer(text, return_tensors="pt").input_ids[0].to(device)
-
-
-@pytest.mark.parametrize("domain", sorted(PROMPTS))
+@pytest.mark.parametrize("domain", sorted(REAL_PROMPTS))
 @pytest.mark.parametrize("gamma", [1, 4, 8])
-def test_greedy_matches_target_only(target, drafts, tokenizer, _pool_device, domain, gamma):
+def test_greedy_matches_target_only(real_target, real_drafts, real_prompts, tokenizer, domain, gamma):
     """Token-for-token equality with target-only greedy decoding."""
     cfg = SamplingConfig(temperature=0.0)
-    prompt_ids = _encode(tokenizer, PROMPTS[domain], _pool_device)
+    prompt_ids = real_prompts[domain]
     eos = {tokenizer.eos_token_id}
 
     reference = generate_baseline(
-        target, prompt_ids, max_new_tokens=64, cfg=cfg, eos_token_ids=eos
+        real_target, prompt_ids, max_new_tokens=64, cfg=cfg, eos_token_ids=eos
     )
 
-    for name, draft in drafts.items():
-        decoder = SpeculativeDecoder(target, draft, gamma=gamma, eos_token_ids=eos)
+    for name, draft in real_drafts.items():
+        decoder = SpeculativeDecoder(real_target, draft, gamma=gamma, eos_token_ids=eos)
         result = decoder.generate(prompt_ids, max_new_tokens=64, cfg=cfg)
         assert result.tokens == reference.tokens, (
             f"{name} @ gamma={gamma} on {domain!r} diverged from target-only greedy:\n"
@@ -89,8 +56,8 @@ def test_greedy_matches_target_only(target, drafts, tokenizer, _pool_device, dom
         )
 
 
-@pytest.mark.parametrize("domain", sorted(PROMPTS))
-def test_acceptance_rate_is_plausible(target, drafts, tokenizer, _pool_device, domain):
+@pytest.mark.parametrize("domain", sorted(REAL_PROMPTS))
+def test_acceptance_rate_is_plausible(real_target, real_drafts, real_prompts, domain):
     """Sanity floor: a same-family draft should not be near-zero acceptance.
 
     This is a smoke test, not a performance claim -- Phase 3 does the real
@@ -98,10 +65,10 @@ def test_acceptance_rate_is_plausible(target, drafts, tokenizer, _pool_device, d
     which shows up as an acceptance rate barely above chance.
     """
     cfg = SamplingConfig(temperature=0.0)
-    prompt_ids = _encode(tokenizer, PROMPTS[domain], _pool_device)
+    prompt_ids = real_prompts[domain]
 
-    for name, draft in drafts.items():
-        decoder = SpeculativeDecoder(target, draft, gamma=4)
+    for name, draft in real_drafts.items():
+        decoder = SpeculativeDecoder(real_target, draft, gamma=4)
         result = decoder.generate(prompt_ids, max_new_tokens=64, cfg=cfg)
         rate = result.extra["stats"].acceptance_rate
         assert rate > 0.25, (
@@ -110,8 +77,8 @@ def test_acceptance_rate_is_plausible(target, drafts, tokenizer, _pool_device, d
         )
 
 
-def test_vocab_widths_differ_as_expected(target, drafts):
+def test_vocab_widths_differ_as_expected(real_target, real_drafts):
     """Guards the align_vocab path against silently becoming a no-op."""
-    assert any(d.vocab_size != target.vocab_size for d in drafts.values()), (
+    assert any(d.vocab_size != real_target.vocab_size for d in real_drafts.values()), (
         "expected at least one draft with a narrower embedding than the target"
     )

@@ -60,3 +60,66 @@ def tiny_draft() -> LoadedModel:
 @pytest.fixture(scope="session")
 def tiny_prompt() -> torch.Tensor:
     return torch.tensor([1, 2, 3, 0, 4], dtype=torch.long)
+
+
+# --------------------------------------------------------------------------
+# The real pool, for the gpu-marked tests.
+#
+# Session-scoped because loading it costs minutes: the eager guarantees and
+# their compiled counterparts live in different files but must share one load.
+# The compiled tests therefore have to hand the models back uncompiled, since
+# compilation mutates them in place -- see compile_utils.uncompile.
+# --------------------------------------------------------------------------
+
+REAL_PROMPTS = {
+    "code": "Write a Python function that returns the n-th Fibonacci number.",
+    "chat": "What are three good reasons to learn to cook at home?",
+    "summarisation": (
+        "Summarise in two sentences: The city council voted on Tuesday to expand "
+        "the bike lane network by forty kilometres over the next three years, "
+        "citing rising cyclist injury rates and pressure from commuter groups."
+    ),
+}
+
+
+@pytest.fixture(scope="session")
+def real_device() -> torch.device:
+    if not torch.cuda.is_available():
+        pytest.skip("no CUDA device available")
+    return torch.device("cuda")
+
+
+@pytest.fixture(scope="session")
+def tokenizer():
+    from specdec.models import load_tokenizer
+
+    return load_tokenizer()
+
+
+@pytest.fixture(scope="session")
+def real_target(real_device):
+    from specdec.models import load_model
+
+    return load_model("target", device=real_device)
+
+
+@pytest.fixture(scope="session")
+def real_drafts(real_device):
+    from specdec.models import load_model, load_registry
+
+    return {
+        s.name: load_model(s.name, device=real_device)
+        for s in load_registry().values()
+        if s.role == "draft"
+    }
+
+
+@pytest.fixture(scope="session")
+def real_prompts(tokenizer, real_device) -> dict[str, torch.Tensor]:
+    out = {}
+    for domain, prompt in REAL_PROMPTS.items():
+        text = tokenizer.apply_chat_template(
+            [{"role": "user", "content": prompt}], tokenize=False, add_generation_prompt=True
+        )
+        out[domain] = tokenizer(text, return_tensors="pt").input_ids[0].to(real_device)
+    return out
