@@ -25,7 +25,7 @@ the eager guarantees there are still measured eagerly.
 from __future__ import annotations
 
 import pytest
-from conftest import divergence_report
+from conftest import assert_matches_or_diverges_at_a_tie
 
 from specdec.baseline import generate_baseline
 from specdec.cache_utils import CachePool
@@ -97,15 +97,24 @@ def test_self_drafting_measures_shape_agreement(
 def test_compiled_speculative_matches_compiled_baseline(
     compiled_pool, real_target, real_drafts, real_prompts, tokenizer, gamma
 ):
-    """The Phase 0 guarantee, restated for the compiled engine.
+    """The Phase 0 guarantee, restated for what the compiled engine can promise.
 
-    Both sides run through the same compiled target, so any divergence here is
-    the width-1 versus width-(gamma+1) gap propagating: one flipped argmax in
-    greedy decoding sends the rest of the sequence somewhere else entirely.
+    The eager engine matches the baseline token for token; that is asserted
+    strictly in ``test_real_models.py`` and it holds because eager forwards are
+    bit-identical across batch widths. Compilation gives that up: inductor
+    emits a shape-specialised kernel per width, the engine drafts through
+    width 1 and verifies through width ``gamma+1``, and bf16 logits contain
+    exact ties. A one-ulp disagreement at a tied position flips the token.
+
+    So the bar here is: identical output, *or* a first difference at a position
+    where the target itself had no meaningful preference. A divergence with a
+    decisive margin still fails, because that would mean the two paths disagree
+    about the distribution rather than about a coin flip.
     """
     cfg = SamplingConfig(temperature=0.0)
     eos = {tokenizer.eos_token_id}
     canonical = min([real_target.vocab_size, *(d.vocab_size for d in real_drafts.values())])
+    margins = []
 
     for domain, prompt_ids in real_prompts.items():
         reference = generate_baseline(
@@ -122,11 +131,18 @@ def test_compiled_speculative_matches_compiled_baseline(
                 real_target, draft, gamma=gamma, eos_token_ids=eos, caches=compiled_pool
             )
             result = decoder.generate(prompt_ids, max_new_tokens=MAX_NEW, cfg=cfg)
-            assert result.tokens == reference.tokens, (
-                f"{name} @ gamma={gamma} on {domain!r} diverged from the compiled "
-                f"target-only baseline:\n"
-                + divergence_report(result.tokens, reference.tokens, tokenizer)
+            margin = assert_matches_or_diverges_at_a_tie(
+                real_target, prompt_ids, result.tokens, reference.tokens,
+                canonical, compiled_pool, tokenizer,
+                context=f"{name} @ gamma={gamma} on {domain!r}",
             )
+            if margin is not None:
+                margins.append((domain, name, margin))
+
+    print(
+        f"\ngamma={gamma}: {len(margins)} of {len(real_prompts) * len(real_drafts)} runs "
+        f"diverged, all at ties" + (f" (margins {[round(m, 5) for _, _, m in margins]})" if margins else "")
+    )
 
 
 def test_acceptance_survives_compilation(compiled_pool, real_target, real_drafts, real_prompts):

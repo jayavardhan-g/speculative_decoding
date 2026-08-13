@@ -72,6 +72,41 @@ nothing. It remains exact against the baseline because the canonical width is a
 property of the engine and the baseline applies the identical projection
 (`generate_baseline(..., vocab_size=decoder.vocab_size)`).
 
+### What exactness costs in bf16
+
+There is one more way to break the guarantee that is worth spelling out,
+because it is invisible until it isn't.
+
+At 14B in bf16 the logits contain **exact ties** — two different token ids
+landing on the identical value, with `argmax` picking whichever id is lower.
+bf16 carries about three decimal digits of mantissa, so this is common rather
+than exotic. A rejection traced during development, from a model drafting for
+*itself* and therefore obliged to accept everything:
+
+```
+target top1-top2 gap = 0.00000
+p at the two contested ids: 19.25000 / 19.25000    <- tie
+q at the two contested ids: 19.12500 / 19.00000    <- broken the other way
+```
+
+Greedy decoding is therefore exquisitely sensitive. Perturb one logit by a
+single ulp — a different kernel, a different batch width, a different
+vocabulary truncation — and the token flips, which redirects everything after
+it. So the guarantee the engine needs is not "close enough", it is:
+
+> the target's width-1 forward must equal row `j` of its width-`γ+1`
+> verification pass, **bit for bit**
+
+because the baseline reads its distribution from the former and the engine from
+the latter. `tests/test_real_models.py` checks that property directly rather
+than inferring it from generated text, which can only tell you that something
+diverged, never which side moved.
+
+None of this threatens the *sampled* path, where the accept/reject rule is
+exact for any `q` and a disagreeing draft costs a target pass rather than
+correctness. It is specifically greedy decoding, where `p` collapses to a point
+mass, that turns a one-ulp difference into a different sentence.
+
 ## Performance: where things actually stand
 
 Correctness is done. Speed is not: **speculative decoding is currently 0.82-0.92x

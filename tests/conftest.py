@@ -15,7 +15,9 @@ from __future__ import annotations
 import pytest
 import torch
 
+from specdec.cache_utils import forward_with_cache
 from specdec.models import LoadedModel, ModelSpec
+from specdec.sampling import align_vocab
 
 TINY_VOCAB_TARGET = 8
 TINY_VOCAB_DRAFT = 6  # deliberately narrower, to exercise align_vocab padding
@@ -101,6 +103,50 @@ def divergence_report(tokens, reference, tokenizer=None) -> str:
         out.append(f"  then got     : {tokenizer.decode(tokens[i:i + 12])!r}")
         out.append(f"  expected     : {tokenizer.decode(reference[i:i + 12])!r}")
     return "\n".join(out)
+
+
+def assert_matches_or_diverges_at_a_tie(
+    target, prompt_ids, tokens, reference, vocab_size, pool, tokenizer, context: str
+) -> float | None:
+    """Equal outputs, or a first difference the model itself could not resolve.
+
+    Strict token equality is the right bar for the eager engine, which is
+    bit-reproducible across batch widths. It is the wrong bar once the step is
+    compiled: inductor emits a shape-specialised kernel per input width, the
+    engine drafts through one width and verifies through another, and bf16
+    logits routinely contain *exact ties* between two ids. A one-ulp difference
+    at a tied position flips the token and redirects the rest of the sequence.
+
+    So instead of asserting the sequences match, this asserts something sharper
+    where they don't: replay the target over the agreed prefix, and require the
+    position where they parted to have been a near-tie. A divergence at a
+    position with a decisive margin is a real bug -- misindexed verification,
+    stale cache -- and still fails.
+
+    Returns the top-1/top-2 margin at the divergence, or None if identical.
+    """
+    if tokens == reference:
+        return None
+
+    n = min(len(tokens), len(reference))
+    i = next((k for k in range(n) if tokens[k] != reference[k]), n)
+
+    cache = pool.acquire(target.model, "tie-check")
+    prefix = torch.cat([prompt_ids, torch.tensor(reference[:i], dtype=torch.long, device=prompt_ids.device)])
+    logits = align_vocab(forward_with_cache(target.model, cache, prefix, 0)[-1].float(), vocab_size)
+    top2 = logits.topk(2).values
+    margin = float(top2[0] - top2[1])
+
+    # bf16 near 20 has an ulp of 1/16, so anything at or below one ulp is a
+    # position where "the argmax" is not well defined to begin with.
+    assert margin <= 0.0625, (
+        f"{context}: diverged at token {i} of {len(reference)} "
+        f"({tokens[i:i + 1]} vs {reference[i:i + 1]}) where the target's top-1/top-2 margin "
+        f"was {margin:.5f} -- decisive, not a tie. That is a real disagreement about the "
+        f"distribution, not bf16 noise.\n"
+        + divergence_report(tokens, reference, tokenizer)
+    )
+    return margin
 
 
 @pytest.fixture(scope="session")
