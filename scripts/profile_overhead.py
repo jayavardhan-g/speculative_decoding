@@ -233,7 +233,14 @@ def end_to_end(title, target, drafts, pool, prompt_ids, cfg, gamma, max_new, rep
 
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--gamma", type=int, default=4)
+    parser.add_argument("--gamma", type=int, default=4, help="draft depth for the main run")
+    parser.add_argument(
+        "--sweep-gammas",
+        type=int,
+        nargs="*",
+        default=[],
+        help="extra draft depths to run compiled, after the main comparison",
+    )
     parser.add_argument("--max-new-tokens", type=int, default=128)
     parser.add_argument("--reps", type=int, default=3)
     parser.add_argument("--max-cache-len", type=int, default=2048)
@@ -281,7 +288,7 @@ def main() -> int:
     # time; missing one it does use makes that step silently run eager.
     print("\ncompiling decode steps ...", flush=True)
     t0 = time.perf_counter()
-    shapes = {1, 2, verify_width}
+    shapes = {1, 2, verify_width} | {g + 1 for g in args.sweep_gammas}
     for lm, role in roles(target, drafts):
         compile_decode(lm.model, shapes)
         warmup_decode(lm.model, lambda m=lm, r=role: pool.acquire(m.model, r), shapes, device)
@@ -310,6 +317,17 @@ def main() -> int:
         pred = predict_speedup(comp_costs, target.name, name, args.gamma, accept_rate)
         print(
             f"  {name:24} {accept_rate:7.3f} {pred:9.2f}x {measured_tps / comp_e2e['baseline']:8.2f}x"
+        )
+
+    # --- how does draft depth trade off against acceptance? ------------------
+    # Deeper drafting amortises the verify over more tokens but compounds the
+    # chance of an early rejection throwing the rest away, so there is an
+    # optimum and it moves with acceptance rate -- which is exactly the knob
+    # Phase 2's controller has to set per domain.
+    for g in sorted(set(args.sweep_gammas) - {args.gamma}):
+        end_to_end(
+            f"compiled, gamma={g}", target, drafts, pool, prompt_ids, cfg,
+            g, args.max_new_tokens, args.reps,
         )
 
     print("\n--- summary (best of reps) ---")
