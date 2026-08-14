@@ -25,7 +25,11 @@ the eager guarantees there are still measured eagerly.
 from __future__ import annotations
 
 import pytest
-from conftest import assert_matches_or_diverges_within_noise, measure_width_sensitivity
+from conftest import (
+    assert_matches_or_diverges_within_noise,
+    measure_width_sensitivity,
+    shape_agreement,
+)
 
 from specdec.baseline import generate_baseline
 from specdec.cache_utils import CachePool
@@ -95,13 +99,25 @@ def test_self_drafting_measures_shape_agreement(
     cfg = SamplingConfig(temperature=0.0)
     decoder = SpeculativeDecoder(real_target, real_target, gamma=GAMMA, caches=compiled_pool)
 
+    # Every domain is measured before anything is asserted. Asserting inside
+    # the loop meant a failure on the first domain left the other two
+    # unevaluated, which is the opposite of what you want from the one test
+    # that quantifies the shape-specialisation gap.
+    rates = {}
     for domain, prompt_ids in real_prompts.items():
         stats = decoder.generate(prompt_ids, max_new_tokens=MAX_NEW, cfg=cfg).extra["stats"]
-        assert stats.acceptance_rate >= SHAPE_AGREEMENT_FLOOR, (
-            f"{domain}: the compiled width-1 and width-{GAMMA + 1} kernels agreed on only "
-            f"{stats.acceptance_rate:.3f} of positions. Below the floor this stops being "
-            "bf16 noise and starts being a real divergence between the two graphs."
-        )
+        agreed, verified = shape_agreement(stats, GAMMA)
+        rates[domain] = (agreed / verified if verified else float("nan"), agreed, verified)
+
+    report = "\n".join(
+        f"  {d:<14} {r:.3f}  ({a}/{v} verified positions)" for d, (r, a, v) in rates.items()
+    )
+    failed = {d: v for d, v in rates.items() if not v[0] >= SHAPE_AGREEMENT_FLOOR}
+    assert not failed, (
+        f"the compiled width-1 and width-{GAMMA + 1} kernels disagreed too often on "
+        f"{sorted(failed)}. Below the floor this stops being bf16 noise and starts being "
+        f"a real divergence between the two graphs.\n{report}"
+    )
 
 
 @pytest.mark.parametrize("gamma", [1, GAMMA])

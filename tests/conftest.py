@@ -105,6 +105,35 @@ def divergence_report(tokens, reference, tokenizer=None) -> str:
     return "\n".join(out)
 
 
+def shape_agreement(stats, gamma: int) -> tuple[int, int]:
+    """Argmax agreements over the positions actually verified, not proposed.
+
+    ``SpecStats.acceptance_rate`` divides by ``n_proposed``, which counts every
+    drafted token including those discarded after a rejection. Those were never
+    compared against the target -- verification stops at the first disagreement
+    -- so scoring them as disagreements understates agreement, and understates
+    it more the larger ``gamma`` is.
+
+    That distinction does not matter for the usual reading of acceptance rate,
+    where wasted draft work is exactly what you want to count. It matters here,
+    where the claim is specifically about how often two kernel widths pick the
+    same argmax: one bf16 near-tie flip at index 1 of a gamma=4 iteration turns
+    into three apparent disagreements, which is enough to sink a floor.
+
+    An iteration that accepted all ``gamma`` proposals verified ``gamma``
+    positions. One that accepted ``n < gamma`` verified ``n + 1``: the n that
+    agreed, plus the one that did not.
+
+    Returns:
+        ``(agreed, verified)`` -- divide for the rate, and report both, since
+        the denominator is the whole point.
+    """
+    per_iter = stats.accepted_per_iteration
+    agreed = sum(per_iter)
+    verified = sum(n if n >= gamma else n + 1 for n in per_iter)
+    return agreed, verified
+
+
 def measure_width_sensitivity(model, prompt_ids, pool, widths=(2, 5, 9)) -> float:
     """How much the target's logits move when only the batch width changes.
 
