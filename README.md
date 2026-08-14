@@ -14,12 +14,19 @@ runtime decision rather than a deployment-time one.
 
 ## Status
 
-**Fixed-draft baseline, correct and faster than the target, now collecting the
-statistics adaptivity will run on.** Single-draft speculative decoding, the
-target-only reference it is verified against, the static-cache plus CUDA-graph
-machinery that makes a draft call genuinely cheaper than a target call, and
-rolling acceptance tracking per draft and depth. The switching controller
-itself is next.
+**Fixed-draft baseline, correct and faster than the target, with the
+statistics adaptivity will run on — and a measurement that moved where the
+adaptivity belongs.** Single-draft speculative decoding, the target-only
+reference it is verified against, the static-cache plus CUDA-graph machinery
+that makes a draft call genuinely cheaper than a target call, and rolling
+acceptance tracking per draft and depth.
+
+Sweeping the pool across code, chat and summarisation found **no separation by
+draft** — the same draft wins every domain on acceptance, and the same other
+one wins every domain on throughput — but **large separation by domain**, with
+the optimum *draft depth* moving sharply between them. So the controller should
+adapt depth rather than switch drafts. See [Do the drafts separate by
+domain?](#do-the-drafts-separate-by-domain). The controller itself is next.
 
 Phase 0 finished correct but *slower than the baseline* — 0.88x — for a reason
 that had nothing to do with the algorithm, so fixing that came first: a
@@ -264,6 +271,76 @@ depth, which is visible but small.
   speculation involved — see [the bf16
   section](#what-exactness-costs-in-bf16).
 
+## Do the drafts separate by domain?
+
+Everything above is measured on one prompt. The premise of adaptive draft
+selection is that no single draft is best everywhere — so before building a
+controller, `scripts/domain_sweep.py` sweeps three prompts per domain across
+every draft at two depths, on the 14B target, greedy, 128 new tokens, median of
+3 reps after a discarded warm-up.
+
+The answer is **no separation by draft, large separation by domain**, and it
+moves where the adaptivity has to live.
+
+Acceptance / speedup, `γ=4`:
+
+| domain | Qwen2.5-1.5B | Qwen2.5-0.5B | Qwen2.5-Coder-1.5B |
+|---|---|---|---|
+| code | 0.805 / 1.89x | 0.734 / **2.23x** | 0.804 / 1.89x |
+| chat | 0.463 / 1.31x | 0.401 / **1.47x** | 0.391 / 1.17x |
+| summarisation | 0.411 / 1.23x | 0.338 / **1.41x** | 0.355 / 1.18x |
+
+The 1.5B has the highest acceptance in every domain. The 0.5B has the highest
+throughput in every domain — it accepts less but costs less, and the cost wins.
+The ordering is identical at `γ=8`. A controller choosing *which draft* has
+nothing to choose.
+
+### Specialisation bought nothing
+
+The sharpest number here is the code column: **Coder-1.5B scores 0.804 where
+the general 1.5B scores 0.805.** A dead heat on code, from the code-specialised
+model, at identical throughput. The two are architecturally identical with
+matching compiled forward cost, so this is a clean acceptance comparison.
+
+There is a mechanism that explains it, and it generalises past this pool.
+Acceptance measures how close `q` is to `p` — and `p` belongs to the *target*, a
+general instruct model. A domain-specialised draft moves away from a general
+target's distribution by roughly as much as it gains on the domain. What earns
+acceptance is **distributional proximity to the target, not task competence**.
+Fine-tuning a draft on your workload is not obviously a way to speed it up.
+
+### Depth is the axis that actually varies
+
+Domain separation is real and large — code accepts roughly twice what chat and
+summarisation do. It just is not exploited by swapping drafts. It is exploited
+by drafting deeper or shallower:
+
+| domain | 0.5B `γ=4` → `γ=8` | Coder-1.5B `γ=4` → `γ=8` |
+|---|---|---|
+| code | 2.23x → **2.60x** | 1.89x → 1.97x |
+| chat | 1.47x → **1.26x** | 1.17x → **0.91x** |
+| summarisation | 1.41x → **1.13x** | 1.18x → **0.90x** |
+
+Deeper drafting helps on code and hurts everywhere else. On chat and
+summarisation at `γ=8` the Coder draft drops **below 1.0x** — slower than not
+speculating at all. That is a stronger case for adaptivity than the original
+one: getting depth wrong does not merely forfeit gains, it goes backwards.
+
+So the controller should adapt **draft depth per domain**, with draft identity a
+fixed choice (the 0.5B) rather than a per-request decision. Phase 1 needs no
+rework for this: statistics are keyed by `Arm(draft, gamma)`, and depth was in
+that key from the start precisely because counts at different depths are not
+comparable.
+
+Caveats: three prompts per domain, 128 tokens, greedy, one target. This is the
+precursor that decides Phase 2's shape, not the Phase 3 benchmark, which uses
+HumanEval / ShareGPT / CNN-DailyMail. It is consistent with the single-prompt
+run above — 2.23x here against 2.25x there for the 0.5B on code.
+
+```bash
+CUDA_VISIBLE_DEVICES=<free gpu> python scripts/domain_sweep.py --gammas 4 8 --reps 3
+```
+
 ## Tracking acceptance
 
 A controller can only be as good as the signal it reads, and two choices about
@@ -366,7 +443,7 @@ src/specdec/
   stats.py         rolling acceptance, split into control and evaluation views
   models.py        pool registry and loading
 configs/models.yaml   the model pool
-scripts/              weight download, side-by-side demo, overhead profiler
+scripts/              weight download, demo, overhead profiler, per-domain sweep
 tests/                see "Tests" below
 ```
 
@@ -378,7 +455,7 @@ tests/                see "Tests" below
 | target | `Qwen2.5-7B-Instruct` | 28 | small-target comparison |
 | draft | `Qwen2.5-1.5B-Instruct` | 28 | general, higher acceptance, costlier proposals |
 | draft | `Qwen2.5-0.5B-Instruct` | 24 | general, cheaper proposals, lower acceptance |
-| draft | `Qwen2.5-Coder-1.5B-Instruct` | 28 | code-specialised |
+| draft | `Qwen2.5-Coder-1.5B-Instruct` | 28 | code-specialised — and never wins; see below |
 
 The layer column is there because it turned out to matter more than parameter
 count — see below.
@@ -390,9 +467,20 @@ tokenisation makes the comparison meaningless rather than merely inaccurate.
 
 The Qwen2.5 family was picked because it is the one readily available stack that
 offers both axes this project needs: a size ladder (the capability/latency
-tradeoff) *and* a domain-specialised sibling on the same tokenizer, so
-acceptance rate genuinely varies by domain and Phase 2's switching has something
-real to exploit.
+tradeoff) *and* a domain-specialised sibling on the same tokenizer.
+
+The second of those did not pay off, and the pool is worth keeping as the
+record of why. The bet was that `Qwen2.5-Coder-1.5B` would win on code and lose
+elsewhere, giving a controller a reason to switch. [Measured](#do-the-drafts-separate-by-domain),
+it wins nothing anywhere: on code it ties its general-purpose twin to within a
+thousandth (0.804 vs 0.805) and at `γ=8` it falls below 1.0x on chat and
+summarisation. Acceptance turns out to track proximity to the *target's*
+distribution rather than competence at the task, and both 1.5Bs are equally
+close to a general instruct target.
+
+That is a real finding rather than a failed setup — it says the size ladder is
+the axis that matters and the specialisation axis is not — but it does mean
+`Qwen2.5-Coder-1.5B` currently earns its ~3 GB of residency only as evidence.
 
 ## Tests
 
