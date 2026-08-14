@@ -341,6 +341,19 @@ tracker.control.estimate(Arm("qwen2.5-0.5b", 4)).tokens_per_iteration  # decisio
 tracker.evaluation.table()                                            # the report
 ```
 
+### What it costs
+
+The brief's stated risk is that switching overhead silently eats the gains it
+exists to produce, so this is measured rather than assumed. `generate()` calls
+`observe()` once per speculative iteration, at **2.18 µs** warm (4.57 µs on the
+first iteration for an arm, which pays the warm-start). Against a 23.6 ms
+iteration that is **0.0092%** — three orders of magnitude below the 1.4%
+already spent on non-forward work, so the throughput numbers above are
+unchanged.
+
+That rules out the *bookkeeping*. It does not yet rule out the switching
+decision itself, which does not exist yet.
+
 ## Layout
 
 ```
