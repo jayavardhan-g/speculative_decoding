@@ -55,15 +55,23 @@ export CUDA_VISIBLE_DEVICES=<index>
 ## Running the tests
 
 ```bash
-pytest                      # fast: kernel + engine correctness on tiny models
+pytest -m "not gpu"         # fast: kernel + engine correctness on tiny models
 pytest -m slow              # adds the statistical distribution tests
 pytest -m hub               # tokenizer compatibility across the pool
 pytest -m gpu               # real Qwen2.5 weights, needs a GPU
 ```
 
-The default run needs neither a GPU nor any downloaded weights: the heavy
-correctness tests deliberately use tiny randomly-initialised models so they can
-draw enough samples to have real statistical power.
+**Use `-m "not gpu"`, not a bare `pytest`.** Bare `pytest` collects the GPU
+tests too. On a machine with no visible GPU they skip, which is why they look
+harmless — but on this box they will try to load the 14B onto whatever device
+is default, and if another user already holds that GPU the run spends sixteen
+minutes before failing with `torch.OutOfMemoryError`. Hiding the device
+(`CUDA_VISIBLE_DEVICES=""`) makes the CPU run unambiguous.
+
+The CPU run needs neither a GPU nor any downloaded weights, with one exception:
+the `hub`-marked tokenizer tests read tokenizer files from the HuggingFace
+cache. The heavy correctness tests deliberately use tiny randomly-initialised
+models so they can draw enough samples to have real statistical power.
 
 `-m gpu` covers both engines: `test_real_models.py` checks the eager
 guarantees, `test_compiled_correctness.py` the compiled ones. They share one

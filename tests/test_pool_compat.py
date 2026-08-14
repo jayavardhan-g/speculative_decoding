@@ -18,7 +18,7 @@ import json
 import pytest
 from transformers import AutoTokenizer
 
-from specdec.models import load_registry
+from specdec.models import default_target_name, load_registry
 
 pytestmark = pytest.mark.hub
 
@@ -30,7 +30,19 @@ def registry():
 
 @pytest.fixture(scope="module")
 def target_spec(registry):
-    return next(s for s in registry.values() if s.role == "target")
+    """The target ``load_model("target")`` actually resolves to.
+
+    Resolved through ``default_target`` rather than by taking the first entry
+    with role "target": the pool declares more than one, and picking whichever
+    came first in the file would silently check the drafts against a target the
+    engine never loads.
+    """
+    return registry[default_target_name()]
+
+
+@pytest.fixture(scope="module")
+def target_specs(registry):
+    return [s for s in registry.values() if s.role == "target"]
 
 
 @pytest.fixture(scope="module")
@@ -45,14 +57,33 @@ def _vocab_fingerprint(tok) -> str:
     return hashlib.sha256(blob).hexdigest()
 
 
-def test_registry_has_one_target_and_several_drafts(registry, draft_specs):
-    assert sum(1 for s in registry.values() if s.role == "target") == 1
+def test_registry_resolves_a_default_target_and_several_drafts(target_spec, draft_specs):
+    """The pool declares more than one target on purpose.
+
+    An earlier version asserted there was exactly one, which stopped being true
+    when the 7B was kept as the small-target comparison point and the default
+    moved to the 14B. What actually has to hold is that ``default_target``
+    names a real target, which ``default_target_name`` validates.
+    """
+    assert target_spec.role == "target"
     assert len(draft_specs) >= 2, "an adaptive pool needs something to switch between"
 
 
-def test_every_draft_shares_the_target_vocabulary(target_spec, draft_specs):
-    target_tok = AutoTokenizer.from_pretrained(target_spec.hf_id)
-    target_fp = _vocab_fingerprint(target_tok)
+def test_every_draft_shares_every_target_vocabulary(target_specs, draft_specs):
+    """Checked against *every* declared target, not just the default one.
+
+    Any target in the registry can be loaded -- ``default_target`` is one line
+    of YAML away from changing -- so a draft that matched only the current
+    default would void the guarantee the moment someone switched it.
+    """
+    fingerprints = {
+        spec.name: _vocab_fingerprint(AutoTokenizer.from_pretrained(spec.hf_id))
+        for spec in target_specs
+    }
+    assert len(set(fingerprints.values())) == 1, (
+        f"the declared targets do not agree with each other: {fingerprints}"
+    )
+    target_fp = next(iter(fingerprints.values()))
 
     for spec in draft_specs:
         draft_tok = AutoTokenizer.from_pretrained(spec.hf_id)
