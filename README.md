@@ -14,10 +14,12 @@ runtime decision rather than a deployment-time one.
 
 ## Status
 
-**Fixed-draft baseline, correct and faster than the target.** Single-draft
-speculative decoding, the target-only reference it is verified against, and the
-static-cache plus CUDA-graph machinery that makes a draft call genuinely
-cheaper than a target call. Adaptive switching is next.
+**Fixed-draft baseline, correct and faster than the target, now collecting the
+statistics adaptivity will run on.** Single-draft speculative decoding, the
+target-only reference it is verified against, the static-cache plus CUDA-graph
+machinery that makes a draft call genuinely cheaper than a target call, and
+rolling acceptance tracking per draft and depth. The switching controller
+itself is next.
 
 Phase 0 finished correct but *slower than the baseline* — 0.88x — for a reason
 that had nothing to do with the algorithm, so fixing that came first: a
@@ -262,6 +264,83 @@ depth, which is visible but small.
   speculation involved — see [the bf16
   section](#what-exactness-costs-in-bf16).
 
+## Tracking acceptance
+
+A controller can only be as good as the signal it reads, and two choices about
+that signal shape everything downstream.
+
+### The domain tag measures, but never controls
+
+A request may carry a `domain` tag (`code`, `chat`, `summarisation`). It is an
+**evaluation key only**: it buckets exact counters for the per-domain report,
+and the controller never sees it. `AcceptanceTracker` splits the two surfaces
+apart — domain-keyed counters live behind `.evaluation`, and `.control` has no
+method that accepts or returns a domain.
+
+Three reasons for holding it out:
+
+- **The tag is a proxy for the thing that matters.** What determines speedup is
+  whether *this draft* is currently predicting *this target* well. "Is this
+  prompt code?" only correlates with that. Measuring acceptance measures the
+  real quantity directly, with no classifier error in between.
+- **A tag-driven controller is a lookup table.** If the tag selects the draft,
+  the result is per-dataset tuning wearing an adaptivity label. Nothing in a
+  real serving path supplies the tag anyway.
+- **Held out, it becomes ground truth.** Because HumanEval *is* code, the tag
+  is exact and free. Keeping it away from the controller turns Phase 3 from
+  "we configured it per domain" into a real question: did the controller
+  rediscover the domain structure without being told it?
+
+`test_control_is_blind_to_domain` feeds two trackers byte-identical acceptance
+streams differing only in their tags and asserts every controller-visible
+quantity matches. A leak here would not crash anything — it would just quietly
+invalidate the headline — so it gets an explicit test.
+
+### Accepted-per-iteration, on two timescales
+
+The tracked quantity is the number of proposals accepted in an iteration, not
+the per-token acceptance rate. An iteration emits `n_accepted + 1` tokens for
+one target forward, so this *is* the speedup ceiling, and it assumes nothing
+about tokens accepting independently — which they do not. The 0.5B emitted 4.13
+accepted tokens per iteration where an independence model predicted 3.35;
+acceptance comes in bursts. A per-token Bernoulli estimator would report a
+confidently wrong variance in exactly this regime.
+
+Domain is constant *within* a request and varies *between* them, so a single
+pooled average over a mixed workload tracks the mixture rather than the request
+in front of it. So there are two estimators:
+
+| | span | read by |
+|---|---|---|
+| fast, per request (`RequestScope`) | ~7 iterations at `α=0.15` | in-flight decisions |
+| slow, per arm (`ControlView`) | many requests at `α=0.02` | the prior a request warm-starts from |
+
+The EMA is what does the regime detection a domain label would otherwise do: it
+has no notion of a domain, only of what has been working lately.
+
+Both carry an explicit accumulated weight rather than dividing by a fixed
+constant, which makes the cold start unbiased — a plain EMA initialised at zero
+reads far too low for its first several updates, precisely where a controller
+makes its worst decisions — and makes warm-starting fall out of the same
+arithmetic. The prior's strength is denominated in **observations**: seeding
+with 2.0 leaves a request exactly where a cold estimator would sit after seeing
+the prior's value twice, so the knob is one a human can reason about and
+`test_prior_observations_are_a_real_count` holds it to that meaning.
+
+Statistics are keyed by `Arm(draft, gamma)`. Depth belongs in the key because
+accepted-per-iteration is bounded above by `gamma`; pooling counts taken at
+different depths would estimate nothing in particular.
+
+Tracking is opt-in and off the Phase 0 path entirely:
+
+```python
+tracker = AcceptanceTracker()
+result = decoder.generate(prompt_ids, 128, cfg, tracker=tracker, domain="code")
+
+tracker.control.estimate(Arm("qwen2.5-0.5b", 4)).tokens_per_iteration  # decisions
+tracker.evaluation.table()                                            # the report
+```
+
 ## Layout
 
 ```
@@ -271,6 +350,7 @@ src/specdec/
   compile_utils.py capturing the fixed-shape decode step as a CUDA graph
   baseline.py      target-only decoding — the correctness reference
   speculative.py   the accept/reject kernel and the fixed-draft engine
+  stats.py         rolling acceptance, split into control and evaluation views
   models.py        pool registry and loading
 configs/models.yaml   the model pool
 scripts/              weight download, side-by-side demo, overhead profiler
@@ -307,6 +387,7 @@ real to exploit.
 |---|---|
 | `test_verify_kernel.py` | the accept/reject rule emits `p`, on synthetic distributions, at 60k samples |
 | `test_engine_correctness.py` | the engine around it: cache indexing, rollback, vocab alignment, iteration chaining |
+| `test_acceptance_stats.py` | the estimator's cold start and decay, and that the domain tag never reaches the controller |
 | `test_sampling.py` | the shared warper path |
 | `test_static_cache.py` | the preallocated backend is indistinguishable from the growable one, including rollback |
 | `test_pool_compat.py` | every draft shares the target's tokenizer |

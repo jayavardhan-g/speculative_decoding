@@ -3,6 +3,10 @@
 Phase 0: correct fixed-draft speculative decoding, plus the target-only
 baseline it is verified against, plus the static-cache and CUDA-graph
 machinery that makes a draft call meaningfully cheaper than a target call.
+
+Phase 1: rolling acceptance statistics on two timescales, keyed by arm for the
+controller and by domain for the report -- deliberately not the same surface.
+See :mod:`specdec.stats`.
 """
 
 from .baseline import GenerationResult, generate_baseline
@@ -11,13 +15,29 @@ from .compile_utils import compile_decode, is_compiled, uncompile, warmup_decode
 from .models import LoadedModel, ModelSpec, load_model, load_registry, load_tokenizer
 from .sampling import SamplingConfig, align_vocab, logits_to_probs, sample_from_probs
 from .speculative import SpecStats, SpeculativeDecoder, verify_and_correct
+from .stats import (
+    AcceptanceEMA,
+    AcceptanceTracker,
+    Arm,
+    ArmStats,
+    ControlView,
+    EvaluationView,
+    RequestScope,
+)
 
 __all__ = [
+    "AcceptanceEMA",
+    "AcceptanceTracker",
+    "Arm",
+    "ArmStats",
     "CachePool",
+    "ControlView",
+    "EvaluationView",
     "GenerationResult",
     "KVCache",
     "LoadedModel",
     "ModelSpec",
+    "RequestScope",
     "SamplingConfig",
     "SpecStats",
     "SpeculativeDecoder",

@@ -48,6 +48,7 @@ from .sampling import (
     sample_from_probs,
     uniform_scalar,
 )
+from .stats import AcceptanceTracker, Arm
 
 
 @dataclass
@@ -235,7 +236,19 @@ class SpeculativeDecoder:
         cfg: SamplingConfig,
         generator: torch.Generator | None = None,
         gamma: int | None = None,
+        tracker: AcceptanceTracker | None = None,
+        domain: str | None = None,
     ) -> GenerationResult:
+        """Generate up to ``max_new_tokens`` tokens speculatively.
+
+        Args:
+            tracker: optional cross-request acceptance statistics. One call is
+                one request: a scope is opened for the duration and fed once
+                per speculative iteration.
+            domain: optional ground-truth label for this request. Recorded on
+                the tracker's *evaluation* side only -- it never reaches the
+                estimates a controller reads. See :mod:`specdec.stats`.
+        """
         gamma = gamma if gamma is not None else self.gamma
         # A per-call gamma changes the verification width. If the target was
         # captured for a different width the step silently falls back to eager
@@ -250,6 +263,11 @@ class SpeculativeDecoder:
             )
         device = prompt_ids.device
         stats = SpecStats()
+        # One generate() call is one request. The scope carries the fast
+        # in-request estimate Phase 2's controller will read; the tracker
+        # behind it keeps the slow cross-request prior that seeds it.
+        scope = tracker.new_scope(domain) if tracker is not None else None
+        arm = Arm(draft=self.draft.name, gamma=gamma)
 
         target_cache = self.caches.acquire(self.target.model, "target")
         draft_cache = self.caches.acquire(self.draft.model, "draft")
@@ -320,6 +338,8 @@ class SpeculativeDecoder:
             stats.n_accepted += n_accepted
             stats.n_iterations += 1
             stats.accepted_per_iteration.append(n_accepted)
+            if scope is not None:
+                scope.observe(arm, n_accepted)
 
             emitted = torch.cat([proposals[:n_accepted], next_token.view(1)])
 
@@ -347,5 +367,12 @@ class SpeculativeDecoder:
             n_target_forwards=n_target_fwd,
             n_draft_forwards=n_draft_fwd,
             elapsed_s=elapsed,
-            extra={"stats": stats, "gamma": gamma, "draft": self.draft.name},
+            extra={
+                "stats": stats,
+                "gamma": gamma,
+                "draft": self.draft.name,
+                "arm": arm,
+                "domain": domain,
+                "scope": scope,
+            },
         )
