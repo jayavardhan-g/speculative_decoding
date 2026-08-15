@@ -26,7 +26,14 @@ draft** — the same draft wins every domain on acceptance, and the same other
 one wins every domain on throughput — but **large separation by domain**, with
 the optimum *draft depth* moving sharply between them. So the controller should
 adapt depth rather than switch drafts. See [Do the drafts separate by
-domain?](#do-the-drafts-separate-by-domain). The controller itself is next.
+domain?](#do-the-drafts-separate-by-domain).
+
+A depth controller exists in `src/specdec/controller.py` and passes its unit
+tests, but it is **unfinished and unverified**: nothing yet checks that varying
+`γ` mid-request leaves the output distribution alone, and it has never run on
+real weights. Treat the fixed-draft engine above as what this repo currently
+delivers. The scope of the adaptive layer is under review, so the sections below
+describe measurements and machinery rather than a shipped controller.
 
 Phase 0 finished correct but *slower than the baseline* — 0.88x — for a reason
 that had nothing to do with the algorithm, so fixing that came first: a
