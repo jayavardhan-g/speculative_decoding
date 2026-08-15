@@ -309,6 +309,43 @@ target's distribution by roughly as much as it gains on the domain. What earns
 acceptance is **distributional proximity to the target, not task competence**.
 Fine-tuning a draft on your workload is not obviously a way to speed it up.
 
+### Where the depth optimum actually is
+
+Sweeping `γ` ∈ {4, 8, 12, 16} on the 0.5B — the draft that wins throughput
+everywhere, and the one the controller fixes on:
+
+| domain | `γ=4` | `γ=8` | `γ=12` | `γ=16` |
+|---|---|---|---|---|
+| code | 2.25x | **2.60x** | 2.44x | 2.31x |
+| chat | **1.42x** | 1.25x | 1.03x | 0.82x |
+| summarisation | **1.41x** | 1.10x | 0.94x | 0.66x |
+
+Code peaks at `γ=8` and turns over. Chat and summarisation fall monotonically
+from `γ=4`, so **their optimum is below 4 and is not yet measured** — the
+mirror of the gap this sweep closed for code.
+
+The stakes are larger than the headline speedups suggest. At `γ=16` every
+domain but code is below 1.0x, bottoming at 0.48x for the Coder draft on
+summarisation. A badly chosen depth is a 2x *slowdown*, not just a forfeited
+gain.
+
+What a depth controller is worth, on an even three-domain mix:
+
+| policy | mean speedup |
+|---|---|
+| fixed `γ=16` | 1.26x |
+| fixed `γ=8` | 1.65x |
+| fixed `γ=4` — the best fixed choice | 1.69x |
+| per-domain oracle | **1.81x** |
+
+So a perfect controller beats the *best* fixed depth by about **7%**, and a
+plausibly-chosen one (`γ=8`, which is what the earlier truncated sweep pointed
+at while throughput was still climbing) by 10%. The 7% is the honest number and
+it is modest. The stronger claim is the one behind it: "`γ=4` is the best fixed
+choice" is only knowable from a full offline sweep over every domain you will
+ever serve. A runtime controller reaches it without that sweep, and stays there
+when the mix changes.
+
 ### Depth is the axis that actually varies
 
 Domain separation is real and large — code accepts roughly twice what chat and

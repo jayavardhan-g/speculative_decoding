@@ -48,6 +48,7 @@ from .sampling import (
     sample_from_probs,
     uniform_scalar,
 )
+from .controller import DepthController
 from .stats import AcceptanceTracker, Arm
 
 
@@ -200,7 +201,12 @@ class SpeculativeDecoder:
         """
         return {"target": frozenset({self.gamma + 1}), "draft": frozenset({1, 2})}
 
-    def compile(self, mode: str = "reduce-overhead", include_baseline: bool = True) -> None:
+    def compile(
+        self,
+        mode: str = "reduce-overhead",
+        include_baseline: bool = True,
+        depths: tuple[int, ...] | None = None,
+    ) -> None:
         """Capture the fixed-shape decode steps for both models.
 
         Args:
@@ -212,6 +218,12 @@ class SpeculativeDecoder:
                 treatment -- a compiled speculative run measured against an
                 uncompiled baseline would show a speedup that is entirely the
                 compiler's.
+            depths: extra draft depths to capture, beyond ``self.gamma``. Pass
+                a :class:`~specdec.controller.DepthController`'s ``depths``
+                here: it may select any of them mid-request, and a width it
+                picks but that was never captured runs eager, which shows up
+                as an unexplained slowdown rather than an error. Capturing a
+                width that never gets used only costs compile time.
 
         Compilation is lazy: the first call at each shape pays it. Use
         :func:`specdec.compile_utils.warmup_decode`, or simply generate a few
@@ -223,6 +235,8 @@ class SpeculativeDecoder:
                 "caches=CachePool(max_length=...) rather than the default dynamic pool"
             )
         target_shapes = set(self.decode_shapes["target"])
+        if depths:
+            target_shapes |= {g + 1 for g in depths}
         if include_baseline:
             target_shapes.add(1)
         compile_decode(self.target.model, target_shapes, mode=mode)
@@ -238,6 +252,7 @@ class SpeculativeDecoder:
         gamma: int | None = None,
         tracker: AcceptanceTracker | None = None,
         domain: str | None = None,
+        controller: DepthController | None = None,
     ) -> GenerationResult:
         """Generate up to ``max_new_tokens`` tokens speculatively.
 
@@ -248,26 +263,42 @@ class SpeculativeDecoder:
             domain: optional ground-truth label for this request. Recorded on
                 the tracker's *evaluation* side only -- it never reaches the
                 estimates a controller reads. See :mod:`specdec.stats`.
+            controller: optional :class:`~specdec.controller.DepthController`.
+                When given it sets ``gamma`` per iteration rather than per
+                call, and ``gamma`` is ignored. Correctness is unaffected: the
+                accept/reject rule is exact for any ``q`` and any width, and
+                each iteration is self-contained, so changing depth between
+                iterations changes only speed.
         """
         gamma = gamma if gamma is not None else self.gamma
         # A per-call gamma changes the verification width. If the target was
         # captured for a different width the step silently falls back to eager
         # and the run is several times slower for no visible reason -- so say
-        # so instead. Phase 2 varies draft depth, and will need every depth it
-        # intends to use captured up front.
+        # so instead. With a controller, *every* candidate depth needs
+        # capturing, and it is worth failing before the first token rather than
+        # partway through a request.
         captured = getattr(self.target.model, "_specdec_decode_shapes", None)
-        if captured is not None and gamma + 1 not in captured:
-            raise ValueError(
-                f"target was compiled for widths {sorted(captured)} but gamma={gamma} needs "
-                f"{gamma + 1}; capture it with compile_decode(target.model, shapes) first"
-            )
+        wanted = sorted(set(controller.depths)) if controller is not None else [gamma]
+        if captured is not None:
+            missing = [g for g in wanted if g + 1 not in captured]
+            if missing:
+                need = (
+                    f"gamma={missing[0]} needs {missing[0] + 1}"
+                    if len(missing) == 1
+                    else f"gammas {missing} need widths {[g + 1 for g in missing]}"
+                )
+                raise ValueError(
+                    f"target was compiled for widths {sorted(captured)} but {need}; "
+                    "capture them with compile_decode(target.model, shapes) first"
+                )
+        if controller is not None:
+            gamma = controller.depth
         device = prompt_ids.device
         stats = SpecStats()
         # One generate() call is one request. The scope carries the fast
         # in-request estimate Phase 2's controller will read; the tracker
         # behind it keeps the slow cross-request prior that seeds it.
         scope = tracker.new_scope(domain) if tracker is not None else None
-        arm = Arm(draft=self.draft.name, gamma=gamma)
 
         target_cache = self.caches.acquire(self.target.model, "target")
         draft_cache = self.caches.acquire(self.draft.model, "draft")
@@ -293,6 +324,15 @@ class SpeculativeDecoder:
             forward_with_cache(self.draft.model, draft_cache, prefill, 0)
             n_target_fwd += 1
             n_draft_fwd += 1
+
+        # Episode accounting for the depth controller. Wall time is taken once
+        # per episode rather than once per iteration: a per-iteration timer
+        # needs a device sync every step, which is exactly the overhead Phase
+        # 0.5 removed. Over a dwell of ~16 iterations the sync is amortised to
+        # nothing, and the minimum dwell the anti-thrash rule needs comes free
+        # with the same structure.
+        ep_tokens = 0
+        ep_start = time.perf_counter()
 
         while int(cur_ids.numel()) - prompt_len < max_new_tokens and not hit_eos:
             seq_len = int(cur_ids.numel())
@@ -339,7 +379,11 @@ class SpeculativeDecoder:
             stats.n_iterations += 1
             stats.accepted_per_iteration.append(n_accepted)
             if scope is not None:
-                scope.observe(arm, n_accepted)
+                # arm tracks the depth actually used, which the controller may
+                # have changed since the last iteration. Attributing counts to
+                # a stale depth would pool measurements taken at different
+                # widths, which Arm exists to prevent.
+                scope.observe(Arm(self.draft.name, gamma), n_accepted)
 
             emitted = torch.cat([proposals[:n_accepted], next_token.view(1)])
 
@@ -351,11 +395,27 @@ class SpeculativeDecoder:
             crop_cache(target_cache, keep)
             crop_cache(draft_cache, keep)
 
+            ep_tokens += int(emitted.numel())
+
             for offset, tok in enumerate(emitted.tolist()):
                 if tok in self.eos_token_ids:
                     cur_ids = cur_ids[: seq_len + offset + 1]
                     hit_eos = True
                     break
+
+            # --- 5. Close the episode, and let the controller pick the depth. --
+            if controller is not None:
+                controller.note_iteration()
+                if controller.episode_done:
+                    # The one sync per episode. Without it the elapsed time
+                    # would measure how fast Python queued the work, not how
+                    # fast the GPU did it, and every depth would look equally
+                    # good.
+                    if device.type == "cuda":
+                        torch.cuda.synchronize()
+                    now = time.perf_counter()
+                    gamma = controller.end_episode(ep_tokens, now - ep_start)
+                    ep_tokens, ep_start = 0, time.perf_counter()
 
         if device.type == "cuda":
             torch.cuda.synchronize()
@@ -371,8 +431,9 @@ class SpeculativeDecoder:
                 "stats": stats,
                 "gamma": gamma,
                 "draft": self.draft.name,
-                "arm": arm,
+                "arm": Arm(self.draft.name, gamma),
                 "domain": domain,
                 "scope": scope,
+                "controller": controller,
             },
         )

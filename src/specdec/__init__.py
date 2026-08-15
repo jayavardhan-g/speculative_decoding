@@ -14,6 +14,7 @@ from .cache_utils import CachePool, KVCache, crop_cache, forward_with_cache, new
 from .compile_utils import compile_decode, is_compiled, uncompile, warmup_decode
 from .models import LoadedModel, ModelSpec, load_model, load_registry, load_tokenizer
 from .sampling import SamplingConfig, align_vocab, logits_to_probs, sample_from_probs
+from .controller import DepthController
 from .speculative import SpecStats, SpeculativeDecoder, verify_and_correct
 from .stats import (
     AcceptanceEMA,
@@ -32,6 +33,7 @@ __all__ = [
     "ArmStats",
     "CachePool",
     "ControlView",
+    "DepthController",
     "EvaluationView",
     "GenerationResult",
     "KVCache",

@@ -28,6 +28,7 @@ from specdec.cache_utils import (
     forward_with_cache,
     new_cache,
 )
+from specdec.controller import DepthController
 from specdec.sampling import SamplingConfig
 from specdec.speculative import SpeculativeDecoder
 
@@ -246,6 +247,32 @@ def test_uncaptured_gamma_is_refused_rather_than_run_slowly(
     decoder.generate(tiny_prompt, max_new_tokens=8, cfg=cfg)  # gamma=4 -> width 5, captured
     with pytest.raises(ValueError, match=r"gamma=7 needs 8"):
         decoder.generate(tiny_prompt, max_new_tokens=8, cfg=cfg, gamma=7)
+
+
+def test_controller_depths_are_all_checked_before_the_first_token(
+    tiny_target, tiny_draft, tiny_prompt, static_pool, monkeypatch
+):
+    """Every depth a controller *might* pick has to be captured, not just the first.
+
+    A controller only reaches its third candidate after several episodes, so
+    checking lazily would let a request run for thousands of tokens and then
+    fall off a cliff mid-generation. Checking the whole candidate set up front
+    turns that into an error before any work is done.
+    """
+    decoder = SpeculativeDecoder(tiny_target, tiny_draft, gamma=4, caches=static_pool)
+    monkeypatch.setattr(tiny_target.model, "_specdec_decode_shapes", frozenset({1, 3, 5}), False)
+    monkeypatch.setattr(
+        tiny_target.model, "_specdec_compiled_forward", tiny_target.model.forward, False
+    )
+    cfg = SamplingConfig(temperature=0.0)
+
+    # 2 and 4 are captured (widths 3 and 5); 9 and 12 are not.
+    ok = DepthController(depths=(2, 4))
+    decoder.generate(tiny_prompt, max_new_tokens=8, cfg=cfg, controller=ok)
+
+    bad = DepthController(depths=(2, 9, 12))
+    with pytest.raises(ValueError, match=r"gammas \[9, 12\] need widths \[10, 13\]"):
+        decoder.generate(tiny_prompt, max_new_tokens=8, cfg=cfg, controller=bad)
 
 
 def test_declared_decode_shapes_are_the_ones_actually_used(
