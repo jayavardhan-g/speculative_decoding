@@ -28,12 +28,19 @@ the optimum *draft depth* moving sharply between them. So the controller should
 adapt depth rather than switch drafts. See [Do the drafts separate by
 domain?](#do-the-drafts-separate-by-domain).
 
+**The adaptive layer was cut.** This repo ships **fixed-draft speculative
+decoding**: one draft model, one fixed depth (`γ=4` by default — the best fixed
+depth measured across the three domains). The sweep above is why: with no
+separation by draft there is nothing for a draft-switching controller to choose,
+and the remaining depth adaptivity was not worth the complexity it carried.
+
 A depth controller exists in `src/specdec/controller.py` and passes its unit
-tests, but it is **unfinished and unverified**: nothing yet checks that varying
-`γ` mid-request leaves the output distribution alone, and it has never run on
-real weights. Treat the fixed-draft engine above as what this repo currently
-delivers. The scope of the adaptive layer is under review, so the sections below
-describe measurements and machinery rather than a shipped controller.
+tests, but it is **unfinished, unverified and not part of what this repo
+delivers**: nothing checks that varying `γ` mid-request leaves the output
+distribution alone, and it has never run on real weights. It is kept, alongside
+the cross-request statistics in `stats.py`, as the record of a measurement that
+changed the design. The sections below describe the engine and the measurements
+behind it, not a shipped controller.
 
 Phase 0 finished correct but *slower than the baseline* — 0.88x — for a reason
 that had nothing to do with the algorithm, so fixing that came first: a
